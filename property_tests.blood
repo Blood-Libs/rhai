@@ -1,0 +1,197 @@
+/// Deterministic `std.Tape` property tests: trap-free fuzzing of arbitrary Rhai scripts,
+/// arithmetic algebraic laws, JSON round-trip invariants, and `RhaiMap` small/SecureMap equivalence.
+namespace rhai
+
+priv fn draw_small_ident(mut t: std.Tape) -> str {
+    let len: u64 = 1u64 + t.pick(5u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let ch: u8 = (97u64 + t.pick(6u64)).to_u8() // 'a'..'f'
+        buf.push_byte(ch)
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn draw_json_dynamic(mut t: std.Tape, depth: u64) -> Dynamic {
+    let kind: u64 = if depth >= 2u64 { t.pick(5u64) } else { t.pick(7u64) }
+    if kind == 0u64 {
+        Dynamic.Unit
+    } else if kind == 1u64 {
+        Dynamic.Bool(t.pick(2u64) == 1u64)
+    } else if kind == 2u64 {
+        Dynamic.Int(t.pick(401u64).to_i64() - 200i64)
+    } else if kind == 3u64 {
+        // Non-integer quarters so Int vs Float round-trips cleanly
+        let k: i64 = t.pick(40u64).to_i64() - 20i64
+        Dynamic.Float(k.to_f64() + 0.25)
+    } else if kind == 4u64 {
+        Dynamic.String(draw_small_ident(mut t))
+    } else if kind == 5u64 {
+        let n: u64 = t.pick(4u64)
+        let xs: Vec<Dynamic> = Vec.with_capacity(n)
+        for _ in 0u64..n { xs.push(draw_json_dynamic(mut t, depth + 1u64)) }
+        Dynamic.Array(move xs)
+    } else {
+        let n: u64 = t.pick(4u64)
+        let m: RhaiMap = RhaiMap.new()
+        for _ in 0u64..n {
+            let k: str = draw_small_ident(mut t)
+            let v: Dynamic = draw_json_dynamic(mut t, depth + 1u64)
+            m.insert(move k, move v)
+        }
+        Dynamic.Map(move m)
+    }
+}
+
+priv fn draw_fuzz_script(mut t: std.Tape) -> str {
+    let tokens: [str; 32] = [
+        "let ", "const ", "x", "y", "0", "1", "42", "-3",
+        "\"hi\"", "`$${x}`", "#\"r\"#", "true", "false", "()",
+        "+", "-", "*", "/", "%", "**", "??", "==", "!=", "<",
+        "(", ")", "[", "]", "{", "}", "#{", ";",
+    ]
+    let n: u64 = t.pick(18u64)
+    let out: str = ""
+    for _ in 0u64..n {
+        let idx: u64 = t.pick(32u64)
+        out.push(tokens[idx])
+        if t.pick(3u64) == 0u64 {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+test "property fuzz arbitrary token streams never trap under sandbox limits" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let eng: Engine = Engine.with_limits(Limits {
+        max_operations: 200u64,
+        max_call_levels: 12u64,
+        max_string_size: 256u64,
+        max_array_size: 32u64,
+        max_map_size: 32u64,
+        max_expr_depth: 16u64,
+        max_function_expr_depth: 12u64,
+    })
+    for _ in 0u64..40u64 {
+        let script: str = draw_fuzz_script(mut t)
+        let res: Result<Dynamic, RhaiError> = try eng.eval(script)
+        // Must terminate cleanly with either a Dynamic value or structured RhaiError (never trap)
+        assert res.is_ok() || res.is_err()
+    }
+}
+
+test "property arithmetic and bitwise laws match native i64" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let eng: Engine = Engine.new()
+    for _ in 0u64..25u64 {
+        let a: i64 = t.pick(201u64).to_i64() - 100i64
+        let b: i64 = t.pick(201u64).to_i64() - 100i64
+        let c: i64 = t.pick(201u64).to_i64() - 100i64
+
+        let scope: Scope = Scope.new()
+        scope.push_int("a", a)
+        scope.push_int("b", b)
+        scope.push_int("c", c)
+
+        // Commutativity, associativity, distributivity, and bitwise involution
+        assert eng.eval_with_scope(mut scope, "a + b == b + a")? == Dynamic.Bool(true)
+        assert eng.eval_with_scope(mut scope, "a * b == b * a")? == Dynamic.Bool(true)
+        assert eng.eval_with_scope(mut scope, "(a + b) + c == a + (b + c)")? == Dynamic.Bool(true)
+        assert eng.eval_with_scope(mut scope, "a * (b + c) == a * b + a * c")? == Dynamic.Bool(true)
+        // Note: in Rhai `==` (prec 90) binds tighter than `^` (prec 30), so bitwise LHS is parenthesized
+        assert eng.eval_with_scope(mut scope, "((a ^ b) ^ b) == a && (a ^ a) == 0")? == Dynamic.Bool(true)
+        assert eng.eval_with_scope(mut scope, "a * b + c")? == Dynamic.Int(a * b + c)
+    }
+}
+
+test "property raw ascii fuzzing of lexer parser and evaluator never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let eng: Engine = Engine.with_limits(Limits {
+        max_operations: 150u64,
+        max_call_levels: 10u64,
+        max_string_size: 128u64,
+        max_array_size: 24u64,
+        max_map_size: 24u64,
+        max_expr_depth: 12u64,
+        max_function_expr_depth: 10u64,
+    })
+    for _ in 0u64..40u64 {
+        let len: u64 = t.pick(32u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for _ in 0u64..len {
+            let b: u8 = (32u64 + t.pick(95u64)).to_u8() // printable ASCII 0x20..0x7E
+            buf.push_byte(b)
+        }
+        let src: str = std.text.from_utf8_lossy(buf.view_of())
+        let res: Result<Dynamic, RhaiError> = try eng.eval(src)
+        assert res.is_ok() || res.is_err()
+    }
+}
+
+test "property Dynamic JSON round-trip preserves exact structure" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..30u64 {
+        let v: Dynamic = draw_json_dynamic(mut t, 0u64)
+        let json: str = v.to_json()
+        let decoded: Dynamic = Dynamic.from_json(json)?
+        assert decoded == v
+    }
+}
+
+test "property RhaiMap small-to-SecureMap promotion matches reference oracle" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let m: RhaiMap = RhaiMap.new()
+    let oracle_keys: Vec<str> = Vec.new()
+    let oracle_vals: Vec<i64> = Vec.new()
+
+    // Perform 50 random insert/overwrite/remove ops spanning well past RHAI_MAP_PROMOTE_THRESHOLD (16)
+    for _ in 0u64..50u64 {
+        let op: u64 = t.pick(5u64)
+        let key_id: u64 = t.pick(28u64)
+        let key: str = "key_${key_id}"
+        if op == 0u64 {
+            // Remove
+            let got: Option<Dynamic> = m.remove(key)
+            let want: Option<i64> = .None
+            let next_k: Vec<str> = Vec.new()
+            let next_v: Vec<i64> = Vec.new()
+            for i in 0u64..oracle_keys.len() {
+                if oracle_keys[i] == key {
+                    want = .Some(oracle_vals[i])
+                } else {
+                    next_k.push(oracle_keys[i].clone())
+                    next_v.push(oracle_vals[i])
+                }
+            }
+            oracle_keys = move next_k
+            oracle_vals = move next_v
+            match want {
+                .None => assert got is .None,
+                .Some(wv) => assert got == .Some(Dynamic.Int(wv)),
+            }
+        } else {
+            // Insert / overwrite
+            let val: i64 = t.pick(1000u64).to_i64()
+            m.insert(key.clone(), Dynamic.Int(val))
+            let updated: bool = for i in 0u64..oracle_keys.len() {
+                if oracle_keys[i] == key {
+                    oracle_vals[i] = val
+                    break true
+                }
+            } else { false }
+            if !updated {
+                oracle_keys.push(key.clone())
+                oracle_vals.push(val)
+            }
+        }
+        assert m.len() == oracle_keys.len()
+    }
+
+    // Verify all keys and values match oracle
+    for i in 0u64..oracle_keys.len() {
+        assert m.contains(oracle_keys[i])
+        assert m.get(oracle_keys[i]) == .Some(Dynamic.Int(oracle_vals[i]))
+    }
+    assert !m.contains("never_inserted_key")
+}

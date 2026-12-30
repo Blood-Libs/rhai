@@ -1,0 +1,346 @@
+/// Arena-indexed Abstract Syntax Tree (`Ast`, `Expr`, `Stmt`, `FnDef`) for the Rhai language.
+namespace rhai
+
+/// Source position (`1`-based `line` and `col`, `0`-based `byte_offset`).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+}
+
+pub fn Span.zero() -> Span {
+    Span { line: 0u64, col: 0u64, byte_offset: 0u64 }
+}
+
+/// Compile-time literal values stored directly in the AST without depending on `Dynamic`.
+@derive(Eq, Show)
+pub enum Literal {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Char(u32),
+    Str(str),
+}
+
+/// Unary prefix operators.
+@derive(Copy, Eq, Show)
+pub enum UnOp {
+    Neg,
+    Pos,
+    Not,
+}
+
+/// Binary operators in exact Rhai precedence order.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    LogAnd,
+    LogOr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    NotIn,
+    NullCoalesce,
+    RangeExcl,
+    RangeIncl,
+}
+
+/// Simple and compound assignment operators.
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+    PowAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+    NullCoalesceAssign,
+}
+
+/// A single pattern inside a `switch` arm (`_` wildcard or expression/range pattern).
+@derive(Copy, Eq, Show)
+pub enum SwitchPat {
+    Wildcard,
+    Expr(u64),
+}
+
+/// One arm of a `switch` expression: `pat1 | pat2 [if guard] => body`.
+@derive(Eq, Show)
+pub struct SwitchArm {
+    pub patterns: Vec<SwitchPat>,
+    pub guard: Option<u64>,
+    pub body: u64,
+    pub span: Span,
+}
+
+/// Arena-indexed Rhai expression node. Child expressions are `u64` indices into `Ast.exprs`
+/// and child statements are `u64` indices into `Ast.stmts`.
+@derive(Eq, Show)
+pub enum Expr {
+    Lit(Literal),
+    Var(str),
+    This,
+    InterpString(Vec<u64>),
+    Array(Vec<u64>),
+    Map(Vec<(str, u64)>),
+    Unary { op: UnOp, expr: u64 },
+    Binary { op: BinOp, left: u64, right: u64 },
+    Index { target: u64, index: u64, optional: bool },
+    Slice { target: u64, start: Option<u64>, end: Option<u64>, inclusive: bool },
+    Prop { target: u64, name: str, optional: bool },
+    Call { name: str, args: Vec<u64> },
+    MethodCall { target: u64, name: str, args: Vec<u64>, optional: bool },
+    Closure { params: Vec<str>, body: u64 },
+    Block(Vec<u64>),
+    If { cond: u64, then_branch: u64, else_branch: Option<u64> },
+    Switch { target: u64, arms: Vec<SwitchArm> },
+    While { cond: u64, body: u64 },
+    DoWhile { body: u64, cond: u64, is_until: bool },
+    Loop { body: u64 },
+    For { item_name: str, index_name: Option<str>, iter: u64, body: u64 },
+    TryCatch { try_body: u64, err_var: Option<str>, catch_body: u64 },
+    Break(Option<u64>),
+    Continue,
+    Return(Option<u64>),
+    Throw(Option<u64>),
+}
+
+/// Arena-indexed Rhai statement node.
+@derive(Eq, Show)
+pub enum Stmt {
+    Let { name: str, init: Option<u64>, is_const: bool, span: Span },
+    Assign { target: u64, op: AssignOp, value: u64, span: Span },
+    Expr { expr: u64, span: Span },
+}
+
+/// A script-defined function (`fn name(p1, p2) { ... }` or `private fn ...`).
+/// Rhai supports function overloading by `(name, params.len())`.
+@derive(Eq, Show)
+pub struct FnDef {
+    pub name: str,
+    pub params: Vec<str>,
+    pub is_private: bool,
+    pub body: u64,
+    pub span: Span,
+}
+
+/// Compiled, reusable Rhai Abstract Syntax Tree (`Engine.compile` / `Engine.compile_expression`).
+@derive(Eq, Show)
+pub struct Ast {
+    pub exprs: Vec<Expr>,
+    pub expr_spans: Vec<Span>,
+    pub stmts: Vec<Stmt>,
+    pub root_stmts: Vec<u64>,
+    pub functions: Vec<FnDef>,
+    pub is_expression_only: bool,
+}
+
+pub fn Ast.new() -> Ast {
+    Ast {
+        exprs: Vec.new(),
+        expr_spans: Vec.new(),
+        stmts: Vec.new(),
+        root_stmts: Vec.new(),
+        functions: Vec.new(),
+        is_expression_only: false,
+    }
+}
+
+pub fn Ast.push_expr(mut a: Ast, move expr: Expr, span: Span) -> u64 {
+    let id: u64 = a.exprs.len()
+    a.exprs.push(move expr)
+    a.expr_spans.push(span)
+    id
+}
+
+pub fn Ast.push_stmt(mut a: Ast, move stmt: Stmt) -> u64 {
+    let id: u64 = a.stmts.len()
+    a.stmts.push(move stmt)
+    id
+}
+
+pub fn Ast.expr_span(a: Ast, id: u64) -> Span {
+    if id < a.expr_spans.len() {
+        a.expr_spans[id]
+    } else {
+        Span.zero()
+    }
+}
+
+pub fn Ast.fn_count(a: Ast) -> u64 {
+    a.functions.len()
+}
+
+pub fn Ast.has_fn(a: Ast, name: str, arity: u64) -> bool {
+    for i in 0u64..a.functions.len() {
+        if a.functions[i].name == name && a.functions[i].params.len() == arity {
+            return true
+        }
+    }
+    false
+}
+
+/// Merges functions from `other` into `a` (later definitions with the same `(name, arity)` replace earlier ones).
+pub fn Ast.merge_functions(mut a: Ast, other: Ast) {
+    let expr_offset: u64 = a.exprs.len()
+    let stmt_offset: u64 = a.stmts.len()
+    for i in 0u64..other.exprs.len() {
+        a.exprs.push(shift_expr_ids(other.exprs[i].clone(), expr_offset, stmt_offset))
+        a.expr_spans.push(other.expr_spans[i])
+    }
+    for i in 0u64..other.stmts.len() {
+        a.stmts.push(shift_stmt_ids(other.stmts[i].clone(), expr_offset, stmt_offset))
+    }
+    for i in 0u64..other.functions.len() {
+        let f: FnDef = FnDef {
+            name: other.functions[i].name.clone(),
+            params: other.functions[i].params.clone(),
+            is_private: other.functions[i].is_private,
+            body: other.functions[i].body + expr_offset,
+            span: other.functions[i].span,
+        }
+        let replaced: bool = for j in 0u64..a.functions.len() {
+            if a.functions[j].name == f.name && a.functions[j].params.len() == f.params.len() {
+                a.functions[j] = f.clone()
+                break true
+            }
+        } else { false }
+        if !replaced {
+            a.functions.push(move f)
+        }
+    }
+}
+
+priv fn shift_opt(o: Option<u64>, off: u64) -> Option<u64> {
+    match o {
+        .Some(v) => .Some(v + off),
+        .None => .None,
+    }
+}
+
+priv fn shift_vec(xs: Vec<u64>, off: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i] + off)
+    }
+    out
+}
+
+priv fn shift_expr_ids(e: Expr, eo: u64, so: u64) -> Expr {
+    match e {
+        .Lit(l) => Expr.Lit(l.clone()),
+        .Var(s) => Expr.Var(s.clone()),
+        .This => Expr.This,
+        .InterpString(ps) => Expr.InterpString(shift_vec(ps, eo)),
+        .Array(xs) => Expr.Array(shift_vec(xs, eo)),
+        .Map(es) => {
+            let out: Vec<(str, u64)> = Vec.with_capacity(es.len())
+            for i in 0u64..es.len() {
+                out.push((es[i].0.clone(), es[i].1 + eo))
+            }
+            Expr.Map(move out)
+        },
+        .Unary { op, expr } => Expr.Unary { op, expr: expr + eo },
+        .Binary { op, left, right } => Expr.Binary { op, left: left + eo, right: right + eo },
+        .Index { target, index, optional } => Expr.Index { target: target + eo, index: index + eo, optional },
+        .Slice { target, start, end, inclusive } => Expr.Slice {
+            target: target + eo,
+            start: shift_opt(start, eo),
+            end: shift_opt(end, eo),
+            inclusive,
+        },
+        .Prop { target, name, optional } => Expr.Prop { target: target + eo, name: name.clone(), optional },
+        .Call { name, args } => Expr.Call { name: name.clone(), args: shift_vec(args, eo) },
+        .MethodCall { target, name, args, optional } => Expr.MethodCall {
+            target: target + eo,
+            name: name.clone(),
+            args: shift_vec(args, eo),
+            optional,
+        },
+        .Closure { params, body } => Expr.Closure { params: params.clone(), body: body + eo },
+        .Block(ss) => Expr.Block(shift_vec(ss, so)),
+        .If { cond, then_branch, else_branch } => Expr.If {
+            cond: cond + eo,
+            then_branch: then_branch + eo,
+            else_branch: shift_opt(else_branch, eo),
+        },
+        .Switch { target, arms } => {
+            let out_arms: Vec<SwitchArm> = Vec.with_capacity(arms.len())
+            for i in 0u64..arms.len() {
+                let pats: Vec<SwitchPat> = Vec.with_capacity(arms[i].patterns.len())
+                for j in 0u64..arms[i].patterns.len() {
+                    let p: SwitchPat = match arms[i].patterns[j] {
+                        .Wildcard => SwitchPat.Wildcard,
+                        .Expr(id) => SwitchPat.Expr(id + eo),
+                    }
+                    pats.push(p)
+                }
+                out_arms.push(SwitchArm {
+                    patterns: move pats,
+                    guard: shift_opt(arms[i].guard, eo),
+                    body: arms[i].body + eo,
+                    span: arms[i].span,
+                })
+            }
+            Expr.Switch { target: target + eo, arms: move out_arms }
+        },
+        .While { cond, body } => Expr.While { cond: cond + eo, body: body + eo },
+        .DoWhile { body, cond, is_until } => Expr.DoWhile { body: body + eo, cond: cond + eo, is_until },
+        .Loop { body } => Expr.Loop { body: body + eo },
+        .For { item_name, index_name, iter, body } => Expr.For {
+            item_name: item_name.clone(),
+            index_name: index_name.clone(),
+            iter: iter + eo,
+            body: body + eo,
+        },
+        .TryCatch { try_body, err_var, catch_body } => Expr.TryCatch {
+            try_body: try_body + eo,
+            err_var: err_var.clone(),
+            catch_body: catch_body + eo,
+        },
+        .Break(v) => Expr.Break(shift_opt(v, eo)),
+        .Continue => Expr.Continue,
+        .Return(v) => Expr.Return(shift_opt(v, eo)),
+        .Throw(v) => Expr.Throw(shift_opt(v, eo)),
+    }
+}
+
+priv fn shift_stmt_ids(s: Stmt, eo: u64, _so: u64) -> Stmt {
+    match s {
+        .Let { name, init, is_const, span } => Stmt.Let {
+            name: name.clone(),
+            init: shift_opt(init, eo),
+            is_const,
+            span,
+        },
+        .Assign { target, op, value, span } => Stmt.Assign {
+            target: target + eo,
+            op,
+            value: value + eo,
+            span,
+        },
+        .Expr { expr, span } => Stmt.Expr { expr: expr + eo, span },
+    }
+}

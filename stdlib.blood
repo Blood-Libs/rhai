@@ -1,0 +1,1879 @@
+/// Built-in Rhai standard library (`>= 80` methods and free functions across Strings, Arrays,
+/// Maps, Blobs, Ranges, Math, Type Introspection, JSON, and pure captured `print`/`debug`).
+namespace rhai
+
+/// Result of dispatching a built-in stdlib method on a receiver value.
+/// `Found(result, mutated)` indicates whether `recv` was mutated in-place and must be written back.
+pub enum StdlibOutcome {
+    Found(Dynamic, bool),
+    ThrownFlow(Dynamic, Span),
+    NotFound,
+}
+
+/// Dispatches a built-in free function (`print`, `debug`, `type_of`, `parse_json`, `to_json`,
+/// `parse_int`, `parse_float`, `range`, `blob`, `Fn`, `PI`, `E`, `TAU`, `min`, `max`, `clamp`,
+/// math functions, `is_def_var`, `is_def_fn`, etc.).
+pub fn dispatch_stdlib_fn(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> Option<Dynamic> fails { RhaiError } {
+    let argc: u64 = args.len()
+
+    // Pure output capture (`caps: []` — no stdout syscalls!)
+    if name == "print" {
+        let line: str = ""
+        for i in 0u64..argc {
+            if i > 0u64 { line.push(" ") }
+            line.push(args[i].to_display_string())
+        }
+        rt.output.push(move line)
+        return .Some(Dynamic.Unit)
+    }
+    if name == "debug" {
+        let line: str = ""
+        for i in 0u64..argc {
+            if i > 0u64 { line.push(" ") }
+            line.push(args[i].to_debug_string())
+        }
+        rt.output.push(move line)
+        return .Some(Dynamic.Unit)
+    }
+
+    // Constants
+    if name == "PI" && argc == 0u64 { return .Some(Dynamic.Float(std.f64.PI)) }
+    if name == "E" && argc == 0u64 { return .Some(Dynamic.Float(std.f64.E)) }
+    if name == "TAU" && argc == 0u64 { return .Some(Dynamic.Float(std.f64.TAU)) }
+
+    // Function pointers & introspection
+    if name == "Fn" && argc == 1u64 {
+        match args[0] {
+            .String(s) => return .Some(Dynamic.FnPtr(s.clone())),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "Fn() expects string, found ${other.type_name()}", span),
+        }
+    }
+    if name == "type_of" && argc == 1u64 {
+        return .Some(Dynamic.String(args[0].type_name()))
+    }
+    if name == "is_shared" && argc == 1u64 {
+        return .Some(Dynamic.Bool(false))
+    }
+    if name == "is_def_var" && argc == 1u64 {
+        match args[0] {
+            .String(vname) => return .Some(Dynamic.Bool(rt.has_var(vname))),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "is_def_var() expects string, found ${other.type_name()}", span),
+        }
+    }
+    if name == "is_def_fn" && argc == 2u64 {
+        match (args[0], args[1]) {
+            (.String(fname), .Int(arity)) if arity >= 0i64 => {
+                let a: u64 = arity.to_u64()
+                let exists: bool = (find_script_fn(rt.ast_store[ast_id], fname, a) is .Some(_))
+                    || (find_native_fn(rt.native_fns, fname, a) is .Some(_))
+                return .Some(Dynamic.Bool(exists))
+            },
+            _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "is_def_fn() expects (string, non-negative int)", span),
+        }
+    }
+
+    // JSON helpers
+    if name == "parse_json" && argc == 1u64 {
+        match args[0] {
+            .String(s) => {
+                let dv: Dynamic = Dynamic.from_json(s)?
+                rt.check_data_size(dv, span)?
+                return .Some(move dv)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "parse_json() expects string, found ${other.type_name()}", span),
+        }
+    }
+    if name == "to_json" && argc == 1u64 {
+        let out: str = args[0].to_json()
+        rt.check_string_len(out.len(), span)?
+        return .Some(Dynamic.String(move out))
+    }
+
+    // `to_string` / `to_debug`
+    if name == "to_string" && argc == 1u64 {
+        let out: str = args[0].to_display_string()
+        rt.check_string_len(out.len(), span)?
+        return .Some(Dynamic.String(move out))
+    }
+    if name == "to_debug" && argc == 1u64 {
+        let out: str = args[0].to_debug_string()
+        rt.check_string_len(out.len(), span)?
+        return .Some(Dynamic.String(move out))
+    }
+
+    // `range(start, end)` and `range(start, end, step)`
+    if name == "range" && (argc == 2u64 || argc == 3u64) {
+        return .Some(stdlib_range(mut rt, args, span)?)
+    }
+
+    // `blob()`, `blob(len)`, `blob(len, fill)`
+    if name == "blob" && argc <= 2u64 {
+        return .Some(stdlib_make_blob(rt, args, span)?)
+    }
+
+    // Parsing functions
+    if name == "parse_int" && (argc == 1u64 || argc == 2u64) {
+        return .Some(stdlib_parse_int(args, span)?)
+    }
+    if name == "parse_float" && argc == 1u64 {
+        return .Some(stdlib_parse_float(args[0], span)?)
+    }
+
+    // Numeric / Math 2-arg and 3-arg free functions
+    if name == "min" && argc == 2u64 {
+        return .Some(stdlib_min_max(args[0], args[1], false, span)?)
+    }
+    if name == "max" && argc == 2u64 {
+        return .Some(stdlib_min_max(args[0], args[1], true, span)?)
+    }
+    if name == "clamp" && argc == 3u64 {
+        return .Some(stdlib_clamp(args[0], args[1], args[2], span)?)
+    }
+    if name == "pow" && argc == 2u64 {
+        return .Some(eval_binop(mut rt, BinOp.Pow, args[0], args[1], span)?)
+    }
+    if name == "atan2" && argc == 2u64 {
+        let x: f64 = dyn_as_f64(args[0], "atan2", span)?
+        let y: f64 = dyn_as_f64(args[1], "atan2", span)?
+        return .Some(Dynamic.Float(std.f64.atan2(x, y)))
+    }
+    if name == "hypot" && argc == 2u64 {
+        let x: f64 = dyn_as_f64(args[0], "hypot", span)?
+        let y: f64 = dyn_as_f64(args[1], "hypot", span)?
+        return .Some(Dynamic.Float(std.f64.hypot(x, y)))
+    }
+    if name == "log" && argc == 2u64 {
+        let x: f64 = dyn_as_f64(args[0], "log", span)?
+        let base: f64 = dyn_as_f64(args[1], "log", span)?
+        return .Some(Dynamic.Float(std.f64.ln(x) / std.f64.ln(base)))
+    }
+
+    // Unary math / conversion functions
+    if argc == 1u64 {
+        let mres: Option<Dynamic> = dispatch_math_unary(name, args[0], span)?
+        if mres is .Some(v) {
+            return .Some(move v)
+        }
+    }
+
+    .None
+}
+
+/// Dispatches a built-in method on `recv`, returning `(StdlibOutcome, updated_recv)`.
+pub fn dispatch_stdlib_method(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    move recv: Dynamic,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    // Universal methods available on every Dynamic value
+    if name == "type_of" && args.is_empty() {
+        let tn: str = recv.type_name()
+        return (StdlibOutcome.Found(Dynamic.String(move tn), false), move recv)
+    }
+    if name == "to_string" && args.is_empty() {
+        let s: str = recv.to_display_string()
+        rt.check_string_len(s.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.String(move s), false), move recv)
+    }
+    if name == "to_debug" && args.is_empty() {
+        let s: str = recv.to_debug_string()
+        rt.check_string_len(s.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.String(move s), false), move recv)
+    }
+    if name == "to_json" && args.is_empty() {
+        let s: str = recv.to_json()
+        rt.check_string_len(s.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.String(move s), false), move recv)
+    }
+    if name == "is_shared" && args.is_empty() {
+        return (StdlibOutcome.Found(Dynamic.Bool(false), false), move recv)
+    }
+
+    match move recv {
+        .String(s) => dispatch_string_method(mut rt, move s, name, args, span)?,
+        .Array(xs) => dispatch_array_method(mut rt, ast_id, move xs, name, args, span)?,
+        .Map(m) => dispatch_map_method(mut rt, ast_id, move m, name, args, span)?,
+        .Blob(bs) => dispatch_blob_method(mut rt, move bs, name, args, span)?,
+        .Range(st, en, incl) => dispatch_range_method(st, en, incl, name, args, span)?,
+        .Int(n) => dispatch_int_method(mut rt, n, name, args, span)?,
+        .Float(f) => dispatch_float_method(mut rt, f, name, args, span)?,
+        .Char(c) => dispatch_char_method(c, name, args),
+        .FnPtr(fn_name) => {
+            if name == "name" && args.is_empty() {
+                (StdlibOutcome.Found(Dynamic.String(fn_name.clone()), false), Dynamic.FnPtr(move fn_name))
+            } else {
+                (StdlibOutcome.NotFound, Dynamic.FnPtr(move fn_name))
+            }
+        },
+        .Closure(c) => {
+            if name == "name" && args.is_empty() {
+                let nm: str = if c.fn_name.is_empty() { "anonymous" } else { c.fn_name.clone() }
+                (StdlibOutcome.Found(Dynamic.String(move nm), false), Dynamic.Closure(move c))
+            } else {
+                (StdlibOutcome.NotFound, Dynamic.Closure(move c))
+            }
+        },
+        other => (StdlibOutcome.NotFound, move other),
+    }
+}
+
+// ============================================================================
+// String methods
+// ============================================================================
+
+priv fn dispatch_string_method(
+    mut rt: EvalRuntime,
+    move s: str,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    let argc: u64 = args.len()
+
+    if name == "len" && argc == 0u64 {
+        let c: i64 = std.text.char_count(s).to_i64()
+        return (StdlibOutcome.Found(Dynamic.Int(c), false), Dynamic.String(move s))
+    }
+    if name == "bytes" && argc == 0u64 {
+        let b: i64 = s.len().to_i64()
+        return (StdlibOutcome.Found(Dynamic.Int(b), false), Dynamic.String(move s))
+    }
+    if name == "is_empty" && argc == 0u64 {
+        let e: bool = s.is_empty()
+        return (StdlibOutcome.Found(Dynamic.Bool(e), false), Dynamic.String(move s))
+    }
+    if (name == "chars" || name == "to_chars") && argc == 0u64 {
+        let scalars: Vec<u32> = str_to_scalars(s)
+        rt.check_array_len(scalars.len(), span)?
+        let out: Vec<Dynamic> = Vec.with_capacity(scalars.len())
+        for i in 0u64..scalars.len() { out.push(Dynamic.Char(scalars[i])) }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.String(move s))
+    }
+    if name == "to_blob" && argc == 0u64 {
+        let bs: Vec<u8> = std.bytes.of_str(s)
+        rt.check_array_len(bs.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Blob(move bs), false), Dynamic.String(move s))
+    }
+    if name == "contains" && argc == 1u64 {
+        let hit: bool = match args[0] {
+            .String(sub) => s.contains(sub),
+            .Char(c) => s.contains(std.text.from_scalar(c)),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.contains expects string or char, found ${other.type_name()}", span),
+        }
+        return (StdlibOutcome.Found(Dynamic.Bool(hit), false), Dynamic.String(move s))
+    }
+    if name == "starts_with" && argc == 1u64 {
+        let hit: bool = match args[0] {
+            .String(pre) => s.starts_with(pre),
+            .Char(c) => s.starts_with(std.text.from_scalar(c)),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.starts_with expects string or char, found ${other.type_name()}", span),
+        }
+        return (StdlibOutcome.Found(Dynamic.Bool(hit), false), Dynamic.String(move s))
+    }
+    if name == "ends_with" && argc == 1u64 {
+        let hit: bool = match args[0] {
+            .String(suf) => s.ends_with(suf),
+            .Char(c) => s.ends_with(std.text.from_scalar(c)),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.ends_with expects string or char, found ${other.type_name()}", span),
+        }
+        return (StdlibOutcome.Found(Dynamic.Bool(hit), false), Dynamic.String(move s))
+    }
+    if name == "index_of" && (argc == 1u64 || argc == 2u64) {
+        let needle: str = match args[0] {
+            .String(sub) => sub.clone(),
+            .Char(c) => std.text.from_scalar(c),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.index_of expects string or char, found ${other.type_name()}", span),
+        }
+        let start_char: i64 = if argc == 2u64 {
+            match args[1] {
+                .Int(n) => n,
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.index_of start must be int, found ${other.type_name()}", span),
+            }
+        } else {
+            0i64
+        }
+        let idx: i64 = string_char_index_of(s, needle, start_char)
+        return (StdlibOutcome.Found(Dynamic.Int(idx), false), Dynamic.String(move s))
+    }
+    if name == "sub_string" && (argc == 1u64 || argc == 2u64) {
+        let sub: str = string_substring_op(s, args, span)?
+        return (StdlibOutcome.Found(Dynamic.String(move sub), false), Dynamic.String(move s))
+    }
+    if name == "crop" && (argc == 1u64 || argc == 2u64) {
+        let cropped: str = string_substring_op(s, args, span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move cropped))
+    }
+    if name == "to_upper" && argc == 0u64 {
+        let up: str = std.text.upper(s)
+        return (StdlibOutcome.Found(Dynamic.String(move up), false), Dynamic.String(move s))
+    }
+    if name == "make_upper" && argc == 0u64 {
+        let up: str = std.text.upper(s)
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move up))
+    }
+    if name == "to_lower" && argc == 0u64 {
+        let lo: str = std.text.lower(s)
+        return (StdlibOutcome.Found(Dynamic.String(move lo), false), Dynamic.String(move s))
+    }
+    if name == "make_lower" && argc == 0u64 {
+        let lo: str = std.text.lower(s)
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move lo))
+    }
+    if name == "trim" && argc == 0u64 {
+        let trimmed: str = s.trim()
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move trimmed))
+    }
+    if name == "replace" && argc == 2u64 {
+        let from: str = dyn_as_str_or_char(args[0], "replace", span)?
+        let to: str = dyn_as_str_or_char(args[1], "replace", span)?
+        let replaced: str = if from.is_empty() { s.clone() } else { s.replace(from, to) }
+        rt.check_string_len(replaced.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move replaced))
+    }
+    if name == "split" && (argc == 1u64 || argc == 2u64) {
+        let delim: str = dyn_as_str_or_char(args[0], "split", span)?
+        let parts: Vec<str> = if argc == 2u64 {
+            let lim: i64 = match args[1] {
+                .Int(n) => n,
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.split limit must be int, found ${other.type_name()}", span),
+            }
+            if lim <= 0i64 { Vec.new() } else { std.text.splitn(s, delim, lim.to_u64()) }
+        } else {
+            if delim.is_empty() {
+                let sc: Vec<u32> = str_to_scalars(s)
+                let ps: Vec<str> = Vec.with_capacity(sc.len())
+                for i in 0u64..sc.len() { ps.push(std.text.from_scalar(sc[i])) }
+                ps
+            } else {
+                s.split(delim)
+            }
+        }
+        rt.check_array_len(parts.len(), span)?
+        let out: Vec<Dynamic> = Vec.with_capacity(parts.len())
+        for i in 0u64..parts.len() { out.push(Dynamic.String(parts[i].clone())) }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.String(move s))
+    }
+    if name == "split_whitespace" && argc == 0u64 {
+        let out: Vec<Dynamic> = Vec.new()
+        let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+        let bs: [u8] = s
+        for i in 0u64..bs.len {
+            if std.text.is_ascii_space(bs[i]) {
+                if !cur.is_empty() {
+                    let tok: str = std.text.from_utf8_lossy(cur.view_of())
+                    out.push(Dynamic.String(move tok))
+                    cur.clear()
+                }
+            } else {
+                cur.push_byte(bs[i])
+            }
+        }
+        if !cur.is_empty() {
+            let tok: str = std.text.from_utf8_lossy(cur.view_of())
+            out.push(Dynamic.String(move tok))
+        }
+        rt.check_array_len(out.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.String(move s))
+    }
+    if name == "lines" && argc == 0u64 {
+        let ls: Vec<str> = s.lines()
+        rt.check_array_len(ls.len(), span)?
+        let out: Vec<Dynamic> = Vec.with_capacity(ls.len())
+        for i in 0u64..ls.len() { out.push(Dynamic.String(ls[i].clone())) }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.String(move s))
+    }
+    if name == "pad" && argc == 2u64 {
+        let target_len: i64 = match args[0] {
+            .Int(n) => n,
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.pad length must be int, found ${other.type_name()}", span),
+        }
+        let fill: str = dyn_as_str_or_char(args[1], "pad", span)?
+        let fill_chars: u64 = std.text.char_count(fill)
+        if target_len > 0i64 && fill_chars > 0u64 {
+            let cur_chars: u64 = std.text.char_count(s)
+            let want: u64 = target_len.to_u64()
+            if want > cur_chars {
+                let need: u64 = want - cur_chars
+                // Pre-check byte size before loop to defeat huge-pad DoS immediately!
+                if rt.limits.max_string_size > 0u64 {
+                    let est: u64 = s.len() + need
+                    if est > rt.limits.max_string_size {
+                        fail RhaiError.at_span(RhaiErrorKind.DataTooLarge, "padded string exceeds max_string_size (${rt.limits.max_string_size})", span)
+                    }
+                }
+                let out: str = s.clone()
+                let added: u64 = 0u64
+                while added < need {
+                    rt.tick(span)?
+                    out.push(fill)
+                    added += fill_chars
+                    rt.check_string_len(out.len(), span)?
+                }
+                return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move out))
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move s))
+    }
+    if name == "pop" && (argc == 0u64 || argc == 1u64) {
+        let chars: Vec<u32> = str_to_scalars(s)
+        if argc == 0u64 {
+            if chars.is_empty() {
+                return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.String(move s))
+            }
+            let last: u32 = chars[chars.len() - 1u64]
+            let out: str = ""
+            for i in 0u64..(chars.len() - 1u64) { std.text.push_scalar(mut out, chars[i]) }
+            return (StdlibOutcome.Found(Dynamic.Char(last), true), Dynamic.String(move out))
+        } else {
+            let cnt: i64 = match args[0] {
+                .Int(n) => n,
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.pop count must be int, found ${other.type_name()}", span),
+            }
+            if cnt <= 0i64 || chars.is_empty() {
+                return (StdlibOutcome.Found(Dynamic.String(""), false), Dynamic.String(move s))
+            }
+            let take: u64 = if cnt.to_u64() >= chars.len() { chars.len() } else { cnt.to_u64() }
+            let split_at: u64 = chars.len() - take
+            let head: str = ""
+            let tail: str = ""
+            for i in 0u64..split_at { std.text.push_scalar(mut head, chars[i]) }
+            for i in split_at..chars.len() { std.text.push_scalar(mut tail, chars[i]) }
+            return (StdlibOutcome.Found(Dynamic.String(move tail), true), Dynamic.String(move head))
+        }
+    }
+    if name == "clear" && argc == 0u64 {
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(""))
+    }
+    if name == "truncate" && argc == 1u64 {
+        let lim: i64 = match args[0] {
+            .Int(n) => n,
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string.truncate expects int, found ${other.type_name()}", span),
+        }
+        if lim <= 0i64 {
+            return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(""))
+        }
+        let chars: Vec<u32> = str_to_scalars(s)
+        let keep: u64 = if lim.to_u64() < chars.len() { lim.to_u64() } else { chars.len() }
+        let out: str = ""
+        for i in 0u64..keep { std.text.push_scalar(mut out, chars[i]) }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move out))
+    }
+    if name == "remove" && argc == 1u64 {
+        let needle: str = dyn_as_str_or_char(args[0], "remove", span)?
+        let out: str = if needle.is_empty() { s.clone() } else { s.replace(needle, "") }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move out))
+    }
+    if name == "append" && argc == 1u64 {
+        let out: str = s.clone()
+        out.push(args[0].to_display_string())
+        rt.check_string_len(out.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.String(move out))
+    }
+    if name == "parse_int" && (argc == 0u64 || argc == 1u64) {
+        let call_args: Vec<Dynamic> = Vec.with_capacity(argc + 1u64)
+        call_args.push(Dynamic.String(s.clone()))
+        if argc == 1u64 { call_args.push(args[0].clone()) }
+        let n: Dynamic = stdlib_parse_int(call_args, span)?
+        return (StdlibOutcome.Found(move n, false), Dynamic.String(move s))
+    }
+    if name == "parse_float" && argc == 0u64 {
+        let f: Dynamic = stdlib_parse_float(Dynamic.String(s.clone()), span)?
+        return (StdlibOutcome.Found(move f, false), Dynamic.String(move s))
+    }
+
+    (StdlibOutcome.NotFound, Dynamic.String(move s))
+}
+
+priv fn dyn_as_str_or_char(v: Dynamic, fn_name: str, span: Span) -> str fails { RhaiError } {
+    match v {
+        .String(s) => s.clone(),
+        .Char(c) => std.text.from_scalar(c),
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "${fn_name} expects string or char, found ${other.type_name()}", span),
+    }
+}
+
+priv fn string_char_index_of(s: str, needle: str, start_char: i64) -> i64 {
+    let hchars: Vec<u32> = str_to_scalars(s)
+    let nchars: Vec<u32> = str_to_scalars(needle)
+    let hlen: u64 = hchars.len()
+    let nlen: u64 = nchars.len()
+    let start: i64 = if start_char < 0i64 { hlen.to_i64() + start_char } else { start_char }
+    let from: u64 = if start <= 0i64 { 0u64 } else { start.to_u64() }
+    if from > hlen || nlen > hlen - from {
+        return -1i64
+    }
+    if nlen == 0u64 {
+        return from.to_i64()
+    }
+    let limit: u64 = hlen - nlen + 1u64
+    for i in from..limit {
+        let ok: bool = for j in 0u64..nlen {
+            if hchars[i + j] != nchars[j] {
+                break false
+            }
+        } else { true }
+        if ok {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn string_substring_op(s: str, args: Vec<Dynamic>, span: Span) -> str fails { RhaiError } {
+    if args.len() == 1u64 {
+        match args[0] {
+            .Range(st, en, incl) => return slice_string_chars(s, .Some(st), .Some(en), incl),
+            .Int(st) => return slice_string_chars(s, .Some(st), .None, false),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "sub_string expects int or range, found ${other.type_name()}", span),
+        }
+    }
+    let start_i: i64 = match args[0] {
+        .Int(n) => n,
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "sub_string start must be int, found ${other.type_name()}", span),
+    }
+    let len_i: i64 = match args[1] {
+        .Int(n) => n,
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "sub_string length must be int, found ${other.type_name()}", span),
+    }
+    if len_i <= 0i64 {
+        return ""
+    }
+    let chars: Vec<u32> = str_to_scalars(s)
+    let total: i64 = chars.len().to_i64()
+    let s_raw: i64 = if start_i < 0i64 { total + start_i } else { start_i }
+    if s_raw >= total {
+        return ""
+    }
+    let lo: u64 = if s_raw < 0i64 { 0u64 } else { s_raw.to_u64() }
+    let skip_neg: i64 = if s_raw < 0i64 { -s_raw } else { 0i64 }
+    let eff_len: i64 = len_i - skip_neg
+    if eff_len <= 0i64 {
+        return ""
+    }
+    let hi: u64 = lo + eff_len.to_u64()
+    let clamped_hi: u64 = if hi > chars.len() { chars.len() } else { hi }
+    let out: str = ""
+    for i in lo..clamped_hi { std.text.push_scalar(mut out, chars[i]) }
+    out
+}
+
+// ============================================================================
+// Array methods (including Higher-Order Functions!)
+// ============================================================================
+
+priv fn dispatch_array_method(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    move xs: Vec<Dynamic>,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    let argc: u64 = args.len()
+
+    if name == "len" && argc == 0u64 {
+        let n: i64 = xs.len().to_i64()
+        return (StdlibOutcome.Found(Dynamic.Int(n), false), Dynamic.Array(move xs))
+    }
+    if name == "is_empty" && argc == 0u64 {
+        let e: bool = xs.is_empty()
+        return (StdlibOutcome.Found(Dynamic.Bool(e), false), Dynamic.Array(move xs))
+    }
+    if name == "first" && argc == 0u64 {
+        let res: Dynamic = if xs.is_empty() { Dynamic.Unit } else { xs[0].clone() }
+        return (StdlibOutcome.Found(move res, false), Dynamic.Array(move xs))
+    }
+    if name == "last" && argc == 0u64 {
+        let res: Dynamic = if xs.is_empty() { Dynamic.Unit } else { xs[xs.len() - 1u64].clone() }
+        return (StdlibOutcome.Found(move res, false), Dynamic.Array(move xs))
+    }
+    if name == "get" && argc == 1u64 {
+        let idx: i64 = expect_int_arg(args[0], "array.get", span)?
+        let res: Dynamic = match resolve_rhai_index(xs.len(), idx) {
+            .Some(i) => xs[i].clone(),
+            .None => Dynamic.Unit,
+        }
+        return (StdlibOutcome.Found(move res, false), Dynamic.Array(move xs))
+    }
+    if name == "set" && argc == 2u64 {
+        let idx: i64 = expect_int_arg(args[0], "array.set", span)?
+        match resolve_rhai_index(xs.len(), idx) {
+            .Some(i) => {
+                xs[i] = args[1].clone()
+                return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move xs))
+            },
+            .None => return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Array(move xs)),
+        }
+    }
+    if name == "push" && argc == 1u64 {
+        xs.push(args[0].clone())
+        rt.check_array_len(xs.len(), span)?
+        let dv: Dynamic = Dynamic.Array(move xs)
+        rt.check_data_size(dv, span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), move dv)
+    }
+    if name == "pop" && argc == 0u64 {
+        if xs.is_empty() {
+            return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Array(move xs))
+        }
+        let popped: Dynamic = xs.pop() catch { NotFound {} => Dynamic.Unit }
+        return (StdlibOutcome.Found(move popped, true), Dynamic.Array(move xs))
+    }
+    if name == "shift" && argc == 0u64 {
+        if xs.is_empty() {
+            return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Array(move xs))
+        }
+        let first: Dynamic = xs[0].clone()
+        let next: Vec<Dynamic> = Vec.with_capacity(xs.len() - 1u64)
+        for i in 1u64..xs.len() { next.push(xs[i].clone()) }
+        return (StdlibOutcome.Found(move first, true), Dynamic.Array(move next))
+    }
+    if name == "insert" && argc == 2u64 {
+        let idx: i64 = expect_int_arg(args[0], "array.insert", span)?
+        let pos: u64 = if idx < 0i64 {
+            let r: i64 = xs.len().to_i64() + idx
+            if r <= 0i64 { 0u64 } else { r.to_u64() }
+        } else if idx.to_u64() >= xs.len() {
+            xs.len()
+        } else {
+            idx.to_u64()
+        }
+        let next: Vec<Dynamic> = Vec.with_capacity(xs.len() + 1u64)
+        for i in 0u64..pos { next.push(xs[i].clone()) }
+        next.push(args[1].clone())
+        for i in pos..xs.len() { next.push(xs[i].clone()) }
+        rt.check_array_len(next.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move next))
+    }
+    if name == "remove" && argc == 1u64 {
+        let idx: i64 = expect_int_arg(args[0], "array.remove", span)?
+        match resolve_rhai_index(xs.len(), idx) {
+            .None => return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Array(move xs)),
+            .Some(pos) => {
+                let removed: Dynamic = xs[pos].clone()
+                let next: Vec<Dynamic> = Vec.with_capacity(xs.len() - 1u64)
+                for i in 0u64..xs.len() {
+                    if i != pos { next.push(xs[i].clone()) }
+                }
+                return (StdlibOutcome.Found(move removed, true), Dynamic.Array(move next))
+            },
+        }
+    }
+    if name == "clear" && argc == 0u64 {
+        xs.clear()
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move xs))
+    }
+    if name == "truncate" && argc == 1u64 {
+        let lim: i64 = expect_int_arg(args[0], "array.truncate", span)?
+        let keep: u64 = if lim <= 0i64 { 0u64 } else if lim.to_u64() < xs.len() { lim.to_u64() } else { xs.len() }
+        xs.truncate(keep)
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move xs))
+    }
+    if name == "chop" && argc == 1u64 {
+        let lim: i64 = expect_int_arg(args[0], "array.chop", span)?
+        if lim <= 0i64 {
+            xs.clear()
+            return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move xs))
+        }
+        let keep: u64 = lim.to_u64()
+        if keep < xs.len() {
+            let start: u64 = xs.len() - keep
+            let next: Vec<Dynamic> = Vec.with_capacity(keep)
+            for i in start..xs.len() { next.push(xs[i].clone()) }
+            return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move next))
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move xs))
+    }
+    if name == "reverse" && argc == 0u64 {
+        let n: u64 = xs.len()
+        let next: Vec<Dynamic> = Vec.with_capacity(n)
+        let i: u64 = n
+        while i > 0u64 {
+            i -= 1u64
+            next.push(xs[i].clone())
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move next))
+    }
+    if name == "append" && argc == 1u64 {
+        match args[0] {
+            .Array(ys) => {
+                for i in 0u64..ys.len() { xs.push(ys[i].clone()) }
+                rt.check_array_len(xs.len(), span)?
+                let dv: Dynamic = Dynamic.Array(move xs)
+                rt.check_data_size(dv, span)?
+                return (StdlibOutcome.Found(Dynamic.Unit, true), move dv)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "array.append expects array, found ${other.type_name()}", span),
+        }
+    }
+    if name == "concat" && argc == 1u64 {
+        match args[0] {
+            .Array(ys) => {
+                let out: Vec<Dynamic> = Vec.with_capacity(xs.len() + ys.len())
+                for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+                for i in 0u64..ys.len() { out.push(ys[i].clone()) }
+                rt.check_array_len(out.len(), span)?
+                return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.Array(move xs))
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "array.concat expects array, found ${other.type_name()}", span),
+        }
+    }
+    if name == "pad" && argc == 2u64 {
+        let want_i: i64 = expect_int_arg(args[0], "array.pad", span)?
+        if want_i > 0i64 && want_i.to_u64() > xs.len() {
+            let want: u64 = want_i.to_u64()
+            rt.check_array_len(want, span)?
+            while xs.len() < want {
+                rt.tick(span)?
+                xs.push(args[1].clone())
+            }
+            let dv: Dynamic = Dynamic.Array(move xs)
+            rt.check_data_size(dv, span)?
+            return (StdlibOutcome.Found(Dynamic.Unit, true), move dv)
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move xs))
+    }
+    if name == "contains" && argc == 1u64 {
+        let found: bool = for i in 0u64..xs.len() {
+            if rhai_eq(xs[i], args[0]) {
+                break true
+            }
+        } else { false }
+        return (StdlibOutcome.Found(Dynamic.Bool(found), false), Dynamic.Array(move xs))
+    }
+    if name == "index_of" && (argc == 1u64 || argc == 2u64) {
+        let start_i: i64 = if argc == 2u64 { expect_int_arg(args[1], "array.index_of", span)? } else { 0i64 }
+        let s_raw: i64 = if start_i < 0i64 { xs.len().to_i64() + start_i } else { start_i }
+        let from: u64 = if s_raw <= 0i64 { 0u64 } else { s_raw.to_u64() }
+        let is_fn: bool = args[0] is .FnPtr(_) | .Closure(_)
+        let found: i64 = -1i64
+        for i in from..xs.len() {
+            rt.tick(span)?
+            if is_fn {
+                let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+                extra.push(xs[i].clone())
+                extra.push(Dynamic.Int(i.to_i64()))
+                let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+                match flow {
+                    .Val(.Bool(true)) => { found = i.to_i64(); break },
+                    .Val(_) => {},
+                    .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                    _ => {},
+                }
+            } else if rhai_eq(xs[i], args[0]) {
+                found = i.to_i64()
+                break
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Int(found), false), Dynamic.Array(move xs))
+    }
+    if name == "join" && argc == 1u64 {
+        let sep: str = dyn_as_str_or_char(args[0], "array.join", span)?
+        let out: str = ""
+        for i in 0u64..xs.len() {
+            rt.tick(span)?
+            if i > 0u64 { out.push(sep) }
+            out.push(xs[i].to_display_string())
+            rt.check_string_len(out.len(), span)?
+        }
+        return (StdlibOutcome.Found(Dynamic.String(move out), false), Dynamic.Array(move xs))
+    }
+    if name == "extract" && (argc == 1u64 || argc == 2u64) {
+        let (lo, hi): (u64, u64) = array_slice_range(xs.len(), args, "array.extract", span)?
+        let out: Vec<Dynamic> = Vec.with_capacity(hi - lo)
+        for i in lo..hi { out.push(xs[i].clone()) }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.Array(move xs))
+    }
+    if name == "drain" && (argc == 1u64 || argc == 2u64) {
+        if argc == 1u64 && (args[0] is .FnPtr(_) | .Closure(_)) {
+            let kept: Vec<Dynamic> = Vec.new()
+            let drained: Vec<Dynamic> = Vec.new()
+            for i in 0u64..xs.len() {
+                rt.tick(span)?
+                let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+                extra.push(xs[i].clone())
+                extra.push(Dynamic.Int(i.to_i64()))
+                let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+                match flow {
+                    .Val(.Bool(true)) => drained.push(xs[i].clone()),
+                    .Val(_) => kept.push(xs[i].clone()),
+                    .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                    _ => {},
+                }
+            }
+            return (StdlibOutcome.Found(Dynamic.Array(move drained), true), Dynamic.Array(move kept))
+        }
+        let (lo, hi): (u64, u64) = array_slice_range(xs.len(), args, "array.drain", span)?
+        let kept: Vec<Dynamic> = Vec.with_capacity(xs.len() - (hi - lo))
+        let drained: Vec<Dynamic> = Vec.with_capacity(hi - lo)
+        for i in 0u64..lo { kept.push(xs[i].clone()) }
+        for i in lo..hi { drained.push(xs[i].clone()) }
+        for i in hi..xs.len() { kept.push(xs[i].clone()) }
+        return (StdlibOutcome.Found(Dynamic.Array(move drained), true), Dynamic.Array(move kept))
+    }
+    if name == "retain" && (argc == 1u64 || argc == 2u64) {
+        if argc == 1u64 && (args[0] is .FnPtr(_) | .Closure(_)) {
+            let kept: Vec<Dynamic> = Vec.new()
+            let removed: Vec<Dynamic> = Vec.new()
+            for i in 0u64..xs.len() {
+                rt.tick(span)?
+                let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+                extra.push(xs[i].clone())
+                extra.push(Dynamic.Int(i.to_i64()))
+                let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+                match flow {
+                    .Val(.Bool(true)) => kept.push(xs[i].clone()),
+                    .Val(_) => removed.push(xs[i].clone()),
+                    .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                    _ => {},
+                }
+            }
+            return (StdlibOutcome.Found(Dynamic.Array(move removed), true), Dynamic.Array(move kept))
+        }
+        let (lo, hi): (u64, u64) = array_slice_range(xs.len(), args, "array.retain", span)?
+        let kept: Vec<Dynamic> = Vec.with_capacity(hi - lo)
+        let removed: Vec<Dynamic> = Vec.with_capacity(xs.len() - (hi - lo))
+        for i in 0u64..lo { removed.push(xs[i].clone()) }
+        for i in lo..hi { kept.push(xs[i].clone()) }
+        for i in hi..xs.len() { removed.push(xs[i].clone()) }
+        return (StdlibOutcome.Found(Dynamic.Array(move removed), true), Dynamic.Array(move kept))
+    }
+    if name == "splice" && (argc == 2u64 || argc == 3u64) {
+        let range_args: Vec<Dynamic> = Vec.new()
+        range_args.push(args[0].clone())
+        let repl_idx: u64 = 1u64
+        if argc == 3u64 {
+            range_args.push(args[1].clone())
+            repl_idx = 2u64
+        }
+        let repl_arr: Vec<Dynamic> = match args[repl_idx] {
+            .Array(rs) => rs.clone(),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "array.splice replacement must be array, found ${other.type_name()}", span),
+        }
+        let (lo, hi): (u64, u64) = array_slice_range(xs.len(), range_args, "array.splice", span)?
+        let next: Vec<Dynamic> = Vec.with_capacity(xs.len() + repl_arr.len())
+        for i in 0u64..lo { next.push(xs[i].clone()) }
+        for i in 0u64..repl_arr.len() { next.push(repl_arr[i].clone()) }
+        for i in hi..xs.len() { next.push(xs[i].clone()) }
+        rt.check_array_len(next.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move next))
+    }
+    if name == "split_at" && argc == 1u64 {
+        let idx: i64 = expect_int_arg(args[0], "array.split_at", span)?
+        let pos: u64 = if idx < 0i64 {
+            let r: i64 = xs.len().to_i64() + idx
+            if r <= 0i64 { 0u64 } else { r.to_u64() }
+        } else if idx.to_u64() >= xs.len() {
+            xs.len()
+        } else {
+            idx.to_u64()
+        }
+        let head: Vec<Dynamic> = Vec.with_capacity(pos)
+        let tail: Vec<Dynamic> = Vec.with_capacity(xs.len() - pos)
+        for i in 0u64..pos { head.push(xs[i].clone()) }
+        for i in pos..xs.len() { tail.push(xs[i].clone()) }
+        return (StdlibOutcome.Found(Dynamic.Array(move tail), true), Dynamic.Array(move head))
+    }
+    if name == "sort" && (argc == 0u64 || argc == 1u64) {
+        let sorted: Vec<Dynamic> = xs.clone()
+        if argc == 0u64 {
+            // Insertion/merge sort using default Rhai comparison
+            sort_default(mut rt, mut sorted, span)?
+        } else {
+            let cmp_fn: Dynamic = args[0].clone()
+            let thrown: Option<(Dynamic, Span)> = sort_by_fn(mut rt, ast_id, mut sorted, cmp_fn, span)?
+            if thrown is .Some(pair) {
+                return (StdlibOutcome.ThrownFlow(pair.0, pair.1), Dynamic.Array(move xs))
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move sorted))
+    }
+    if name == "dedup" && (argc == 0u64 || argc == 1u64) {
+        if xs.len() <= 1u64 {
+            return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Array(move xs))
+        }
+        let out: Vec<Dynamic> = Vec.with_capacity(xs.len())
+        out.push(xs[0].clone())
+        for i in 1u64..xs.len() {
+            rt.tick(span)?
+            let prev: Dynamic = out[out.len() - 1u64].clone()
+            let is_dup: bool = if argc == 0u64 {
+                rhai_eq(prev, xs[i])
+            } else {
+                let pair_args: Vec<Dynamic> = Vec.with_capacity(2u64)
+                pair_args.push(prev.clone())
+                pair_args.push(xs[i].clone())
+                let flow: EvalFlow = eval_call_fn_value(mut rt, ast_id, args[0].clone(), .None, pair_args, span)?
+                match flow {
+                    .Val(.Bool(b)) => b,
+                    .Val(_) => false,
+                    .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                    _ => false,
+                }
+            }
+            if !is_dup {
+                out.push(xs[i].clone())
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Array(move out))
+    }
+
+    // --- Higher-order functions: map, filter, reduce, reduce_rev, some, all, for_each, find, zip ---
+
+    if name == "map" && argc == 1u64 {
+        let out: Vec<Dynamic> = Vec.with_capacity(xs.len())
+        for i in 0u64..xs.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            match flow {
+                .Val(v) => out.push(move v),
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => out.push(Dynamic.Unit),
+            }
+        }
+        rt.check_array_len(out.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.Array(move xs))
+    }
+    if name == "filter" && argc == 1u64 {
+        let out: Vec<Dynamic> = Vec.new()
+        for i in 0u64..xs.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            match flow {
+                .Val(.Bool(true)) => out.push(xs[i].clone()),
+                .Val(_) => {},
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => {},
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.Array(move xs))
+    }
+    if name == "reduce" && (argc == 1u64 || argc == 2u64) {
+        let acc: Dynamic = if argc == 2u64 { args[1].clone() } else { Dynamic.Unit }
+        for i in 0u64..xs.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(3u64)
+            extra.push(acc.clone())
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            match flow {
+                .Val(v) => { acc = move v },
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => {},
+            }
+        }
+        return (StdlibOutcome.Found(move acc, false), Dynamic.Array(move xs))
+    }
+    if name == "reduce_rev" && (argc == 1u64 || argc == 2u64) {
+        let acc: Dynamic = if argc == 2u64 { args[1].clone() } else { Dynamic.Unit }
+        let i: u64 = xs.len()
+        while i > 0u64 {
+            i -= 1u64
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(3u64)
+            extra.push(acc.clone())
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            match flow {
+                .Val(v) => { acc = move v },
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => {},
+            }
+        }
+        return (StdlibOutcome.Found(move acc, false), Dynamic.Array(move xs))
+    }
+    if name == "some" && argc == 1u64 {
+        for i in 0u64..xs.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            match flow {
+                .Val(.Bool(true)) => return (StdlibOutcome.Found(Dynamic.Bool(true), false), Dynamic.Array(move xs)),
+                .Val(_) => {},
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => {},
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Bool(false), false), Dynamic.Array(move xs))
+    }
+    if name == "all" && argc == 1u64 {
+        for i in 0u64..xs.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            match flow {
+                .Val(.Bool(true)) => {},
+                .Val(_) => return (StdlibOutcome.Found(Dynamic.Bool(false), false), Dynamic.Array(move xs)),
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => return (StdlibOutcome.Found(Dynamic.Bool(false), false), Dynamic.Array(move xs)),
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Bool(true), false), Dynamic.Array(move xs))
+    }
+    if name == "for_each" && argc == 1u64 {
+        for i in 0u64..xs.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            if flow is .Thrown(tv, tsp) {
+                return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs))
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Array(move xs))
+    }
+    if name == "find" && (argc == 1u64 || argc == 2u64) {
+        let start_i: i64 = if argc == 2u64 { expect_int_arg(args[1], "array.find", span)? } else { 0i64 }
+        let s_raw: i64 = if start_i < 0i64 { xs.len().to_i64() + start_i } else { start_i }
+        let from: u64 = if s_raw <= 0i64 { 0u64 } else { s_raw.to_u64() }
+        for i in from..xs.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+            extra.push(xs[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], xs[i], extra, span)?
+            match flow {
+                .Val(.Bool(true)) => return (StdlibOutcome.Found(xs[i].clone(), false), Dynamic.Array(move xs)),
+                .Val(_) => {},
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => {},
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Array(move xs))
+    }
+    if name == "zip" && argc == 2u64 {
+        let ys: Vec<Dynamic> = match args[0] {
+            .Array(b) => b.clone(),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "array.zip expects array, found ${other.type_name()}", span),
+        }
+        let n: u64 = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+        let out: Vec<Dynamic> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(3u64)
+            extra.push(xs[i].clone())
+            extra.push(ys[i].clone())
+            extra.push(Dynamic.Int(i.to_i64()))
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[1], xs[i], extra, span)?
+            match flow {
+                .Val(v) => out.push(move v),
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Array(move xs)),
+                _ => out.push(Dynamic.Unit),
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.Array(move xs))
+    }
+
+    (StdlibOutcome.NotFound, Dynamic.Array(move xs))
+}
+
+priv fn expect_int_arg(v: Dynamic, fn_name: str, span: Span) -> i64 fails { RhaiError } {
+    match v {
+        .Int(n) => n,
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "${fn_name} expects integer, found ${other.type_name()}", span),
+    }
+}
+
+/// Resolves Rhai `(start, len)` or `(range)` slice arguments for `extract` / `drain` / `retain` / `splice`.
+priv fn array_slice_range(total: u64, args: Vec<Dynamic>, fn_name: str, span: Span) -> (u64, u64) fails { RhaiError } {
+    if args.len() == 1u64 {
+        match args[0] {
+            .Range(st, en, incl) => {
+                // Note: in Rhai `extract(a, 0..=-1)` has `en < st` when `en` is negative (empty!)
+                // whereas `extract(a, 3..=2)` has `en < st` -> empty. Non-negative range indices:
+                let lo: u64 = if st <= 0i64 { 0u64 } else if st.to_u64() >= total { total } else { st.to_u64() }
+                let hi_raw: i64 = if incl { en + 1i64 } else { en }
+                let hi: u64 = if hi_raw <= 0i64 { 0u64 } else if hi_raw.to_u64() >= total { total } else { hi_raw.to_u64() }
+                return if hi < lo { (lo, lo) } else { (lo, hi) }
+            },
+            .Int(st) => {
+                let s_raw: i64 = if st < 0i64 { total.to_i64() + st } else { st }
+                let lo: u64 = if s_raw <= 0i64 { 0u64 } else if s_raw.to_u64() >= total { total } else { s_raw.to_u64() }
+                return (lo, total)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "${fn_name} expects int or range, found ${other.type_name()}", span),
+        }
+    }
+    let st: i64 = expect_int_arg(args[0], fn_name, span)?
+    let cnt: i64 = expect_int_arg(args[1], fn_name, span)?
+    if cnt <= 0i64 {
+        let lo_z: u64 = if st <= 0i64 { 0u64 } else if st.to_u64() >= total { total } else { st.to_u64() }
+        return (lo_z, lo_z)
+    }
+    let s_raw: i64 = if st < 0i64 { total.to_i64() + st } else { st }
+    if s_raw >= total.to_i64() {
+        return (total, total)
+    }
+    let lo: u64 = if s_raw < 0i64 { 0u64 } else { s_raw.to_u64() }
+    let eff: i64 = if s_raw < 0i64 { cnt + s_raw } else { cnt }
+    if eff <= 0i64 {
+        return (lo, lo)
+    }
+    let hi: u64 = lo + eff.to_u64()
+    if hi > total { (lo, total) } else { (lo, hi) }
+}
+
+priv fn sort_default(mut rt: EvalRuntime, mut xs: Vec<Dynamic>, span: Span) fails { RhaiError } {
+    // Stable insertion sort (fast for typical script arrays and O(1) extra space)
+    for i in 1u64..xs.len() {
+        let key: Dynamic = xs[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            rt.tick(span)?
+            if dyn_sort_gt(xs[j - 1u64], key) {
+                xs[j] = xs[j - 1u64].clone()
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        xs[j] = move key
+    }
+}
+
+priv fn dyn_sort_gt(a: Dynamic, b: Dynamic) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x > y,
+        (.Float(x), .Float(y)) => x > y,
+        (.Int(x), .Float(y)) => x.to_f64() > y,
+        (.Float(x), .Int(y)) => x > y.to_f64(),
+        (.String(x), .String(y)) => x > y,
+        (.Char(x), .Char(y)) => x > y,
+        (.Bool(x), .Bool(y)) => x && !y,
+        _ => false,
+    }
+}
+
+priv fn sort_by_fn(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    mut xs: Vec<Dynamic>,
+    cmp_fn: Dynamic,
+    span: Span,
+) -> Option<(Dynamic, Span)> fails { RhaiError } {
+    for i in 1u64..xs.len() {
+        let key: Dynamic = xs[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            rt.tick(span)?
+            let pair: Vec<Dynamic> = Vec.with_capacity(2u64)
+            pair.push(xs[j - 1u64].clone())
+            pair.push(key.clone())
+            let flow: EvalFlow = eval_call_fn_value(mut rt, ast_id, cmp_fn.clone(), .None, pair, span)?
+            let should_swap: bool = match flow {
+                .Val(.Int(c)) => c > 0i64,
+                .Val(.Bool(b)) => b,
+                .Val(_) => false,
+                .Thrown(tv, tsp) => return .Some((move tv, tsp)),
+                _ => false,
+            }
+            if should_swap {
+                xs[j] = xs[j - 1u64].clone()
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        xs[j] = move key
+    }
+    .None
+}
+
+// ============================================================================
+// Map methods
+// ============================================================================
+
+priv fn dispatch_map_method(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    move m: RhaiMap,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    let argc: u64 = args.len()
+
+    if name == "len" && argc == 0u64 {
+        let n: i64 = m.len().to_i64()
+        return (StdlibOutcome.Found(Dynamic.Int(n), false), Dynamic.Map(move m))
+    }
+    if name == "is_empty" && argc == 0u64 {
+        let e: bool = m.is_empty()
+        return (StdlibOutcome.Found(Dynamic.Bool(e), false), Dynamic.Map(move m))
+    }
+    if name == "keys" && argc == 0u64 {
+        let ks: Vec<str> = m.keys()
+        let out: Vec<Dynamic> = Vec.with_capacity(ks.len())
+        for i in 0u64..ks.len() { out.push(Dynamic.String(ks[i].clone())) }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.Map(move m))
+    }
+    if name == "values" && argc == 0u64 {
+        let vs: Vec<Dynamic> = m.values()
+        return (StdlibOutcome.Found(Dynamic.Array(move vs), false), Dynamic.Map(move m))
+    }
+    if name == "contains" && argc == 1u64 {
+        let k: str = dyn_as_str_or_char(args[0], "map.contains", span)?
+        let hit: bool = m.contains(k)
+        return (StdlibOutcome.Found(Dynamic.Bool(hit), false), Dynamic.Map(move m))
+    }
+    if name == "get" && argc == 1u64 {
+        let k: str = dyn_as_str_or_char(args[0], "map.get", span)?
+        let val: Dynamic = match m.get(k) {
+            .Some(v) => v,
+            .None => Dynamic.Unit,
+        }
+        return (StdlibOutcome.Found(move val, false), Dynamic.Map(move m))
+    }
+    if name == "set" && argc == 2u64 {
+        let k: str = dyn_as_str_or_char(args[0], "map.set", span)?
+        m.insert(move k, args[1].clone())
+        rt.check_map_len(m.len(), span)?
+        let dv: Dynamic = Dynamic.Map(move m)
+        rt.check_data_size(dv, span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), move dv)
+    }
+    if name == "remove" && argc == 1u64 {
+        let k: str = dyn_as_str_or_char(args[0], "map.remove", span)?
+        let removed: Dynamic = match m.remove(k) {
+            .Some(v) => v,
+            .None => Dynamic.Unit,
+        }
+        return (StdlibOutcome.Found(move removed, true), Dynamic.Map(move m))
+    }
+    if name == "mixin" && argc == 1u64 {
+        match args[0] {
+            .Map(m2) => {
+                m.mixin(m2)
+                rt.check_map_len(m.len(), span)?
+                let dv: Dynamic = Dynamic.Map(move m)
+                rt.check_data_size(dv, span)?
+                return (StdlibOutcome.Found(Dynamic.Unit, true), move dv)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "map.mixin expects map, found ${other.type_name()}", span),
+        }
+    }
+    if name == "fill_with" && argc == 1u64 {
+        match args[0] {
+            .Map(m2) => {
+                m.fill_with(m2)
+                rt.check_map_len(m.len(), span)?
+                let dv: Dynamic = Dynamic.Map(move m)
+                rt.check_data_size(dv, span)?
+                return (StdlibOutcome.Found(Dynamic.Unit, true), move dv)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "map.fill_with expects map, found ${other.type_name()}", span),
+        }
+    }
+    if name == "clear" && argc == 0u64 {
+        m.clear()
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Map(move m))
+    }
+    if name == "filter" && argc == 1u64 {
+        let entries: Vec<(str, Dynamic)> = m.entries()
+        let next: RhaiMap = RhaiMap.new()
+        for i in 0u64..entries.len() {
+            rt.tick(span)?
+            let extra: Vec<Dynamic> = Vec.with_capacity(2u64)
+            extra.push(Dynamic.String(entries[i].0.clone()))
+            extra.push(entries[i].1.clone())
+            let flow: EvalFlow = eval_call_hof_callback(mut rt, ast_id, args[0], entries[i].1, extra, span)?
+            match flow {
+                .Val(.Bool(true)) => next.insert(entries[i].0.clone(), entries[i].1.clone()),
+                .Val(_) => {},
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), Dynamic.Map(move m)),
+                _ => {},
+            }
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Map(move next))
+    }
+
+    // Object-map OOP method dispatch: if map has a property holding a `FnPtr`/`Closure`, invoke it with `this = map`!
+    match m.get(name) {
+        .Some(fn_val) if fn_val is .FnPtr(_) | .Closure(_) => {
+            let (flow, new_this): (EvalFlow, Option<Dynamic>) =
+                eval_call_fn_value_with_this(mut rt, ast_id, move fn_val, .Some(Dynamic.Map(move m)), args, span)?
+            let out_map: Dynamic = match new_this {
+                .Some(nt) => nt,
+                .None => Dynamic.Map(RhaiMap.new()),
+            }
+            match flow {
+                .Val(v) => return (StdlibOutcome.Found(move v, true), move out_map),
+                .Thrown(tv, tsp) => return (StdlibOutcome.ThrownFlow(move tv, tsp), move out_map),
+                _ => return (StdlibOutcome.Found(Dynamic.Unit, true), move out_map),
+            }
+        },
+        _ => {},
+    }
+
+    (StdlibOutcome.NotFound, Dynamic.Map(move m))
+}
+
+// ============================================================================
+// Blob methods
+// ============================================================================
+
+priv fn stdlib_make_blob(rt: EvalRuntime, args: Vec<Dynamic>, span: Span) -> Dynamic fails { RhaiError } {
+    if args.is_empty() {
+        return Dynamic.Blob(Vec.new())
+    }
+    let len_i: i64 = expect_int_arg(args[0], "blob", span)?
+    if len_i <= 0i64 {
+        return Dynamic.Blob(Vec.new())
+    }
+    let len: u64 = len_i.to_u64()
+    rt.check_array_len(len, span)?
+    let fill: u8 = if args.len() == 2u64 {
+        expect_int_arg(args[1], "blob", span)?.to_u8()
+    } else {
+        0u8
+    }
+    Dynamic.Blob(Vec.filled(len, fill))
+}
+
+priv fn dispatch_blob_method(
+    mut rt: EvalRuntime,
+    move bs: Vec<u8>,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    let argc: u64 = args.len()
+    if name == "len" && argc == 0u64 {
+        let n: i64 = bs.len().to_i64()
+        return (StdlibOutcome.Found(Dynamic.Int(n), false), Dynamic.Blob(move bs))
+    }
+    if name == "is_empty" && argc == 0u64 {
+        let e: bool = bs.is_empty()
+        return (StdlibOutcome.Found(Dynamic.Bool(e), false), Dynamic.Blob(move bs))
+    }
+    if name == "push" && argc == 1u64 {
+        let b: u8 = expect_int_arg(args[0], "blob.push", span)?.to_u8()
+        bs.push(b)
+        rt.check_array_len(bs.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Blob(move bs))
+    }
+    if name == "pop" && argc == 0u64 {
+        if bs.is_empty() {
+            return (StdlibOutcome.Found(Dynamic.Unit, false), Dynamic.Blob(move bs))
+        }
+        let v: u8 = bs.pop() catch { NotFound {} => 0u8 }
+        return (StdlibOutcome.Found(Dynamic.Int(v.to_i64()), true), Dynamic.Blob(move bs))
+    }
+    if name == "clear" && argc == 0u64 {
+        bs.clear()
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Blob(move bs))
+    }
+    if name == "reverse" && argc == 0u64 {
+        let n: u64 = bs.len()
+        let next: Vec<u8> = Vec.with_capacity(n)
+        let i: u64 = n
+        while i > 0u64 {
+            i -= 1u64
+            next.push(bs[i])
+        }
+        return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Blob(move next))
+    }
+    if name == "as_string" && argc == 0u64 {
+        let s: str = std.text.from_utf8_lossy(bs.view_of())
+        rt.check_string_len(s.len(), span)?
+        return (StdlibOutcome.Found(Dynamic.String(move s), false), Dynamic.Blob(move bs))
+    }
+    if name == "to_array" && argc == 0u64 {
+        let out: Vec<Dynamic> = Vec.with_capacity(bs.len())
+        for i in 0u64..bs.len() { out.push(Dynamic.Int(bs[i].to_i64())) }
+        return (StdlibOutcome.Found(Dynamic.Array(move out), false), Dynamic.Blob(move bs))
+    }
+    (StdlibOutcome.NotFound, Dynamic.Blob(move bs))
+}
+
+// ============================================================================
+// Range methods
+// ============================================================================
+
+priv fn stdlib_range(mut rt: EvalRuntime, args: Vec<Dynamic>, span: Span) -> Dynamic fails { RhaiError } {
+    if args.len() == 2u64 {
+        match (args[0], args[1]) {
+            (.Int(s), .Int(e)) => return Dynamic.Range(s, e, false),
+            _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "range(start, end) expects integers", span),
+        }
+    }
+    // 3-arg `range(start, end, step)` for int or float
+    match (args[0], args[1], args[2]) {
+        (.Int(s), .Int(e), .Int(step)) => {
+            let out: Vec<Dynamic> = Vec.new()
+            if step == 0i64 { return Dynamic.Array(move out) }
+            let cur: i64 = s
+            while (step > 0i64 && cur < e) || (step < 0i64 && cur > e) {
+                rt.tick(span)?
+                out.push(Dynamic.Int(cur))
+                rt.check_array_len(out.len(), span)?
+                let next: Option<i64> = try { .Some(cur.checked_add(step)?) } catch { std.Overflow { .. } => .None }
+                match next {
+                    .Some(v) => { cur = v },
+                    .None => break,
+                }
+            }
+            Dynamic.Array(move out)
+        },
+        _ => {
+            let s: f64 = dyn_as_f64(args[0], "range", span)?
+            let e: f64 = dyn_as_f64(args[1], "range", span)?
+            let step: f64 = dyn_as_f64(args[2], "range", span)?
+            let out: Vec<Dynamic> = Vec.new()
+            if step == 0.0 || !step.is_finite() { return Dynamic.Array(move out) }
+            let cur: f64 = s
+            while (step > 0.0 && cur < e) || (step < 0.0 && cur > e) {
+                rt.tick(span)?
+                out.push(Dynamic.Float(cur))
+                rt.check_array_len(out.len(), span)?
+                cur += step
+            }
+            Dynamic.Array(move out)
+        },
+    }
+}
+
+priv fn dispatch_range_method(
+    st: i64,
+    en: i64,
+    incl: bool,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    let r: Dynamic = Dynamic.Range(st, en, incl)
+    if name == "start" && args.is_empty() { return (StdlibOutcome.Found(Dynamic.Int(st), false), move r) }
+    if name == "end" && args.is_empty() { return (StdlibOutcome.Found(Dynamic.Int(en), false), move r) }
+    if name == "is_inclusive" && args.is_empty() { return (StdlibOutcome.Found(Dynamic.Bool(incl), false), move r) }
+    if name == "is_exclusive" && args.is_empty() { return (StdlibOutcome.Found(Dynamic.Bool(!incl), false), move r) }
+    if name == "is_empty" && args.is_empty() {
+        let e: bool = if incl { st > en } else { st >= en }
+        return (StdlibOutcome.Found(Dynamic.Bool(e), false), move r)
+    }
+    if name == "len" && args.is_empty() {
+        let empty: bool = if incl { st > en } else { st >= en }
+        if empty { return (StdlibOutcome.Found(Dynamic.Int(0i64), false), move r) }
+        let diff: i64 = en - st + (if incl { 1i64 } else { 0i64 })
+        return (StdlibOutcome.Found(Dynamic.Int(diff), false), move r)
+    }
+    if name == "contains" && args.len() == 1u64 {
+        let hit: bool = match args[0] {
+            .Int(n) => if incl { n >= st && n <= en } else { n >= st && n < en },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "range.contains expects int, found ${other.type_name()}", span),
+        }
+        return (StdlibOutcome.Found(Dynamic.Bool(hit), false), move r)
+    }
+    (StdlibOutcome.NotFound, move r)
+}
+
+// ============================================================================
+// Math, Int, Float, Char methods & parsing
+// ============================================================================
+
+priv fn dyn_as_f64(v: Dynamic, fn_name: str, span: Span) -> f64 fails { RhaiError } {
+    match v {
+        .Float(f) => f,
+        .Int(n) => n.to_f64(),
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "${fn_name} expects number, found ${other.type_name()}", span),
+    }
+}
+
+priv fn stdlib_min_max(a: Dynamic, b: Dynamic, want_max: bool, span: Span) -> Dynamic fails { RhaiError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => Dynamic.Int(if want_max { if x >= y { x } else { y } } else { if x <= y { x } else { y } }),
+        (.Float(x), .Float(y)) => Dynamic.Float(if want_max { std.f64.max(x, y) } else { std.f64.min(x, y) }),
+        (.Int(x), .Float(y)) => Dynamic.Float(if want_max { std.f64.max(x.to_f64(), y) } else { std.f64.min(x.to_f64(), y) }),
+        (.Float(x), .Int(y)) => Dynamic.Float(if want_max { std.f64.max(x, y.to_f64()) } else { std.f64.min(x, y.to_f64()) }),
+        (.String(x), .String(y)) => Dynamic.String(if want_max { if x >= y { x.clone() } else { y.clone() } } else { if x <= y { x.clone() } else { y.clone() } }),
+        (.Char(x), .Char(y)) => Dynamic.Char(if want_max { if x >= y { x } else { y } } else { if x <= y { x } else { y } }),
+        (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot compare ${x.type_name()} and ${y.type_name()}", span),
+    }
+}
+
+priv fn stdlib_clamp(x: Dynamic, lo: Dynamic, hi: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    let a: Dynamic = stdlib_min_max(x, lo, true, span)?
+    stdlib_min_max(a, hi, false, span)?
+}
+
+priv fn dispatch_math_unary(name: str, v: Dynamic, span: Span) -> Option<Dynamic> fails { RhaiError } {
+    if name == "abs" {
+        match v {
+            .Int(n) => {
+                if n == std.i64.MIN {
+                    fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer abs overflow", span)
+                }
+                return .Some(Dynamic.Int(if n < 0i64 { -n } else { n }))
+            },
+            .Float(f) => return .Some(Dynamic.Float(if f < 0.0 { -f } else { f })),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "abs() expects number, found ${other.type_name()}", span),
+        }
+    }
+    if name == "sign" {
+        match v {
+            .Int(n) => return .Some(Dynamic.Int(if n < 0i64 { -1i64 } else if n > 0i64 { 1i64 } else { 0i64 })),
+            .Float(f) => {
+                if f.is_nan() {
+                    fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "sign of NaN is undefined", span)
+                }
+                return .Some(Dynamic.Int(if f < 0.0 { -1i64 } else if f > 0.0 { 1i64 } else { 0i64 }))
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "sign() expects number, found ${other.type_name()}", span),
+        }
+    }
+    if name == "is_odd" {
+        match v {
+            .Int(n) => return .Some(Dynamic.Bool((n & 1i64) != 0i64)),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "is_odd() expects int, found ${other.type_name()}", span),
+        }
+    }
+    if name == "is_even" {
+        match v {
+            .Int(n) => return .Some(Dynamic.Bool((n & 1i64) == 0i64)),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "is_even() expects int, found ${other.type_name()}", span),
+        }
+    }
+    if name == "is_zero" {
+        match v {
+            .Int(n) => return .Some(Dynamic.Bool(n == 0i64)),
+            .Float(f) => return .Some(Dynamic.Bool(f == 0.0)),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "is_zero() expects number, found ${other.type_name()}", span),
+        }
+    }
+    if name == "to_int" {
+        match v {
+            .Int(n) => return .Some(Dynamic.Int(n)),
+            .Float(f) => return .Some(Dynamic.Int(checked_f64_to_i64(f, span)?)),
+            .Char(c) => return .Some(Dynamic.Int(c.to_i64())),
+            .Bool(b) => return .Some(Dynamic.Int(if b { 1i64 } else { 0i64 })),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "to_int() unsupported for ${other.type_name()}", span),
+        }
+    }
+    if name == "int" {
+        match v {
+            .Int(n) => return .Some(Dynamic.Int(n)),
+            .Float(f) => return .Some(Dynamic.Float(std.f64.trunc(f))),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "int() expects number, found ${other.type_name()}", span),
+        }
+    }
+    if name == "fraction" {
+        let f: f64 = dyn_as_f64(v, "fraction", span)?
+        return .Some(Dynamic.Float(std.f64.fract(f)))
+    }
+    if name == "float" || name == "to_float" {
+        match v {
+            .Float(f) => return .Some(Dynamic.Float(f)),
+            .Int(n) => return .Some(Dynamic.Float(n.to_f64())),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "${name}() expects number, found ${other.type_name()}", span),
+        }
+    }
+    if name == "floor" {
+        return .Some(Dynamic.Float(std.f64.floor(dyn_as_f64(v, "floor", span)?)))
+    }
+    if name == "ceiling" || name == "ceil" {
+        return .Some(Dynamic.Float(std.f64.ceil(dyn_as_f64(v, "ceiling", span)?)))
+    }
+    if name == "round" {
+        return .Some(Dynamic.Float(std.f64.round(dyn_as_f64(v, "round", span)?)))
+    }
+    if name == "sqrt" {
+        return .Some(Dynamic.Float(std.f64.sqrt(dyn_as_f64(v, "sqrt", span)?)))
+    }
+    if name == "cbrt" {
+        return .Some(Dynamic.Float(std.f64.cbrt(dyn_as_f64(v, "cbrt", span)?)))
+    }
+    if name == "exp" {
+        return .Some(Dynamic.Float(std.f64.exp(dyn_as_f64(v, "exp", span)?)))
+    }
+    if name == "ln" {
+        return .Some(Dynamic.Float(std.f64.ln(dyn_as_f64(v, "ln", span)?)))
+    }
+    if name == "log10" {
+        return .Some(Dynamic.Float(std.f64.log10(dyn_as_f64(v, "log10", span)?)))
+    }
+    if name == "log2" {
+        return .Some(Dynamic.Float(std.f64.log2(dyn_as_f64(v, "log2", span)?)))
+    }
+    if name == "sin" {
+        return .Some(Dynamic.Float(std.f64.sin(dyn_as_f64(v, "sin", span)?)))
+    }
+    if name == "cos" {
+        return .Some(Dynamic.Float(std.f64.cos(dyn_as_f64(v, "cos", span)?)))
+    }
+    if name == "tan" {
+        return .Some(Dynamic.Float(std.f64.tan(dyn_as_f64(v, "tan", span)?)))
+    }
+    if name == "asin" {
+        return .Some(Dynamic.Float(std.f64.asin(dyn_as_f64(v, "asin", span)?)))
+    }
+    if name == "acos" {
+        return .Some(Dynamic.Float(std.f64.acos(dyn_as_f64(v, "acos", span)?)))
+    }
+    if name == "atan" {
+        return .Some(Dynamic.Float(std.f64.atan(dyn_as_f64(v, "atan", span)?)))
+    }
+    if name == "sinh" {
+        return .Some(Dynamic.Float(std.f64.sinh(dyn_as_f64(v, "sinh", span)?)))
+    }
+    if name == "cosh" {
+        return .Some(Dynamic.Float(std.f64.cosh(dyn_as_f64(v, "cosh", span)?)))
+    }
+    if name == "tanh" {
+        return .Some(Dynamic.Float(std.f64.tanh(dyn_as_f64(v, "tanh", span)?)))
+    }
+    if name == "to_radians" {
+        return .Some(Dynamic.Float(dyn_as_f64(v, "to_radians", span)? * (std.f64.PI / 180.0)))
+    }
+    if name == "to_degrees" {
+        return .Some(Dynamic.Float(dyn_as_f64(v, "to_degrees", span)? * (180.0 / std.f64.PI)))
+    }
+    if name == "is_nan" {
+        return .Some(Dynamic.Bool(dyn_as_f64(v, "is_nan", span)?.is_nan()))
+    }
+    if name == "is_infinite" {
+        return .Some(Dynamic.Bool(dyn_as_f64(v, "is_infinite", span)?.is_infinite()))
+    }
+    if name == "is_finite" {
+        return .Some(Dynamic.Bool(dyn_as_f64(v, "is_finite", span)?.is_finite()))
+    }
+    if name == "to_hex" {
+        match v {
+            .Int(n) => return .Some(Dynamic.String(format_int_radix(n, 16u64))),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "to_hex() expects int, found ${other.type_name()}", span),
+        }
+    }
+    if name == "to_octal" {
+        match v {
+            .Int(n) => return .Some(Dynamic.String(format_int_radix(n, 8u64))),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "to_octal() expects int, found ${other.type_name()}", span),
+        }
+    }
+    if name == "to_binary" {
+        match v {
+            .Int(n) => return .Some(Dynamic.String(format_int_radix(n, 2u64))),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "to_binary() expects int, found ${other.type_name()}", span),
+        }
+    }
+    .None
+}
+
+priv fn checked_f64_to_i64(f: f64, span: Span) -> i64 fails { RhaiError } {
+    if !f.is_finite() {
+        fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "cannot convert non-finite float to i64", span)
+    }
+    // Exact i64 representable range in IEEE-754 f64: [-2^63, 2^63)
+    if f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+        fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "float out of i64 range", span)
+    }
+    std.f64.trunc(f).to_i64()
+}
+
+priv fn format_int_radix(n: i64, radix: u64) -> str {
+    let u: u64 = n.to_u64()
+    if u == 0u64 { return "0" }
+    let digits: [u8] = "0123456789abcdef"
+    let rev: Vec<u8> = Vec.new()
+    while u > 0u64 {
+        rev.push(digits[u % radix])
+        u = u / radix
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rev.len())
+    let i: u64 = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0" }
+}
+
+priv fn dispatch_int_method(
+    mut rt: EvalRuntime,
+    n: i64,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    let recv: Dynamic = Dynamic.Int(n)
+    if args.is_empty() {
+        let u: Option<Dynamic> = dispatch_math_unary(name, recv, span)?
+        if u is .Some(v) {
+            return (StdlibOutcome.Found(move v, false), move recv)
+        }
+    } else if args.len() == 1u64 {
+        if name == "min" { return (StdlibOutcome.Found(stdlib_min_max(recv, args[0], false, span)?, false), move recv) }
+        if name == "max" { return (StdlibOutcome.Found(stdlib_min_max(recv, args[0], true, span)?, false), move recv) }
+        if name == "pow" { return (StdlibOutcome.Found(eval_binop(mut rt, BinOp.Pow, recv, args[0], span)?, false), move recv) }
+    } else if args.len() == 2u64 && name == "clamp" {
+        return (StdlibOutcome.Found(stdlib_clamp(recv, args[0], args[1], span)?, false), move recv)
+    }
+    (StdlibOutcome.NotFound, move recv)
+}
+
+priv fn dispatch_float_method(
+    mut rt: EvalRuntime,
+    f: f64,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (StdlibOutcome, Dynamic) fails { RhaiError } {
+    let recv: Dynamic = Dynamic.Float(f)
+    if args.is_empty() {
+        let u: Option<Dynamic> = dispatch_math_unary(name, recv, span)?
+        if u is .Some(v) {
+            return (StdlibOutcome.Found(move v, false), move recv)
+        }
+    } else if args.len() == 1u64 {
+        if name == "min" { return (StdlibOutcome.Found(stdlib_min_max(recv, args[0], false, span)?, false), move recv) }
+        if name == "max" { return (StdlibOutcome.Found(stdlib_min_max(recv, args[0], true, span)?, false), move recv) }
+        if name == "pow" { return (StdlibOutcome.Found(eval_binop(mut rt, BinOp.Pow, recv, args[0], span)?, false), move recv) }
+        if name == "log" {
+            let base: f64 = dyn_as_f64(args[0], "log", span)?
+            return (StdlibOutcome.Found(Dynamic.Float(std.f64.ln(f) / std.f64.ln(base)), false), move recv)
+        }
+        if name == "atan2" {
+            let y: f64 = dyn_as_f64(args[0], "atan2", span)?
+            return (StdlibOutcome.Found(Dynamic.Float(std.f64.atan2(f, y)), false), move recv)
+        }
+        if name == "hypot" {
+            let y: f64 = dyn_as_f64(args[0], "hypot", span)?
+            return (StdlibOutcome.Found(Dynamic.Float(std.f64.hypot(f, y)), false), move recv)
+        }
+    } else if args.len() == 2u64 && name == "clamp" {
+        return (StdlibOutcome.Found(stdlib_clamp(recv, args[0], args[1], span)?, false), move recv)
+    }
+    (StdlibOutcome.NotFound, move recv)
+}
+
+priv fn dispatch_char_method(
+    c: u32,
+    name: str,
+    args: Vec<Dynamic>,
+) -> (StdlibOutcome, Dynamic) {
+    let recv: Dynamic = Dynamic.Char(c)
+    if args.is_empty() {
+        if name == "to_int" {
+            return (StdlibOutcome.Found(Dynamic.Int(c.to_i64()), false), move recv)
+        }
+        if name == "to_upper" {
+            let up: str = std.text.upper(std.text.from_scalar(c))
+            let cp: u32 = std.text.decode_char(up, 0u64).c
+            return (StdlibOutcome.Found(Dynamic.Char(cp), false), move recv)
+        }
+        if name == "to_lower" {
+            let lo: str = std.text.lower(std.text.from_scalar(c))
+            let cp: u32 = std.text.decode_char(lo, 0u64).c
+            return (StdlibOutcome.Found(Dynamic.Char(cp), false), move recv)
+        }
+        if name == "make_upper" {
+            let up: str = std.text.upper(std.text.from_scalar(c))
+            let cp: u32 = std.text.decode_char(up, 0u64).c
+            return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Char(cp))
+        }
+        if name == "make_lower" {
+            let lo: str = std.text.lower(std.text.from_scalar(c))
+            let cp: u32 = std.text.decode_char(lo, 0u64).c
+            return (StdlibOutcome.Found(Dynamic.Unit, true), Dynamic.Char(cp))
+        }
+    }
+    (StdlibOutcome.NotFound, move recv)
+}
+
+priv fn stdlib_parse_int(args: Vec<Dynamic>, span: Span) -> Dynamic fails { RhaiError } {
+    let s: str = match args[0] {
+        .String(txt) => txt.trim(),
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "parse_int expects string, found ${other.type_name()}", span),
+    }
+    let radix: u64 = if args.len() == 2u64 {
+        let r: i64 = expect_int_arg(args[1], "parse_int", span)?
+        if r < 2i64 || r > 36i64 {
+            fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "radix must be between 2 and 36, got ${r}", span)
+        }
+        r.to_u64()
+    } else {
+        10u64
+    }
+    if radix == 10u64 {
+        let n: i64 = try { std.num.parse_i64(s)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "cannot parse '${s}' as integer", span)
+        }
+        return Dynamic.Int(n)
+    }
+    let bs: [u8] = s
+    if bs.len == 0u64 {
+        fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "cannot parse empty string as integer", span)
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if bs[0] == '-' {
+        neg = true
+        i = 1u64
+    } else if bs[0] == '+' {
+        i = 1u64
+    }
+    if i >= bs.len {
+        fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "cannot parse '${s}' as integer", span)
+    }
+    let acc: u64 = 0u64
+    while i < bs.len {
+        let b: u8 = bs[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'z' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'Z' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            99u64
+        }
+        if d >= radix {
+            fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "invalid digit in '${s}' for radix ${radix}", span)
+        }
+        acc = try { acc.checked_mul(radix)?.checked_add(d)? } catch {
+            std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer overflow parsing '${s}'", span)
+        }
+        i += 1u64
+    }
+    if neg {
+        if acc > 9223372036854775808u64 {
+            fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer underflow parsing '${s}'", span)
+        }
+        if acc == 9223372036854775808u64 { Dynamic.Int(std.i64.MIN) } else { Dynamic.Int(-(acc.to_i64())) }
+    } else {
+        if acc > 9223372036854775807u64 {
+            fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer overflow parsing '${s}'", span)
+        }
+        Dynamic.Int(acc.to_i64())
+    }
+}
+
+priv fn stdlib_parse_float(v: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    let s: str = match v {
+        .String(txt) => txt.trim(),
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "parse_float expects string, found ${other.type_name()}", span),
+    }
+    let f: f64 = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "cannot parse '${s}' as float", span)
+    }
+    Dynamic.Float(f)
+}

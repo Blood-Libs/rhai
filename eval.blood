@@ -1,0 +1,2712 @@
+/// Sandboxed Rhai AST evaluator with anti-DoS resource budgets (`Limits`), lexical scoping,
+/// shared-cell mutable closure captures, UFCS method dispatch, `this` writeback, and full
+/// Rhai operator, control-flow, and `try`/`catch`/`throw` semantics.
+namespace rhai
+
+/// Anti-DoS execution and compilation limits enforced across every step, loop, call, and container.
+/// A value of `0` disables that specific limit (except `max_call_levels` which defaults to `64`).
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_operations: u64 = 0u64,
+    pub max_call_levels: u64 = 64u64,
+    pub max_string_size: u64 = 0u64,
+    pub max_array_size: u64 = 0u64,
+    pub max_map_size: u64 = 0u64,
+    pub max_expr_depth: u64 = 64u64,
+    pub max_function_expr_depth: u64 = 32u64,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+pub fn Limits.to_parse_config(lim: Limits, expression_only: bool) -> ParseConfig {
+    ParseConfig {
+        max_expr_depth: lim.max_expr_depth,
+        max_function_expr_depth: lim.max_function_expr_depth,
+        max_string_size: lim.max_string_size,
+        expression_only,
+    }
+}
+
+/// A host-registered native Blood function callable from Rhai scripts.
+/// `arity == std.u64.MAX` indicates a variadic function accepting any argument count.
+pub struct NativeFnEntry {
+    pub name: str,
+    pub arity: u64,
+    pub handler: fn([Dynamic]) -> Result<Dynamic, EvalError>,
+}
+
+/// One lexical variable slot inside `EvalRuntime.env`.
+priv struct VarBinding {
+    priv name: str,
+    priv is_const: bool,
+    priv cell_id: Option<u64>,
+    priv value: Dynamic,
+}
+
+/// Internal evaluation outcome carrying normal values or structured control-flow transfers.
+pub enum EvalFlow {
+    Val(Dynamic),
+    Break(Dynamic),
+    Continue,
+    Return(Dynamic),
+    Thrown(Dynamic, Span),
+}
+
+/// Mutable runtime state for a single evaluation session (reused across `Engine` invocations
+/// for registered ASTs, shared closure cells, and captured `print`/`debug` output).
+pub struct EvalRuntime {
+    pub limits: Limits,
+    pub op_count: u64,
+    pub call_level: u64,
+    pub output: Vec<str>,
+    pub native_fns: Vec<NativeFnEntry>,
+    pub ast_store: Vec<Ast>,
+    pub active_ast_id: u64,
+    pub shared_cells: Vec<Dynamic>,
+    priv env: Vec<VarBinding>,
+    priv frame_bases: Vec<u64>,
+    priv this_stack: Vec<Option<Dynamic>>,
+    priv current_err: Option<RhaiError>,
+    priv current_thrown: Option<(Dynamic, Span)>,
+}
+
+pub fn EvalRuntime.new(limits: Limits) -> EvalRuntime {
+    EvalRuntime {
+        limits,
+        op_count: 0u64,
+        call_level: 0u64,
+        output: Vec.new(),
+        native_fns: Vec.new(),
+        ast_store: Vec.new(),
+        active_ast_id: 0u64,
+        shared_cells: Vec.new(),
+        env: Vec.new(),
+        frame_bases: Vec.new(),
+        this_stack: Vec.new(),
+        current_err: .None,
+        current_thrown: .None,
+    }
+}
+
+/// Increments the operation counter and fails with `TooManyOperations` if `limits.max_operations` is exceeded.
+pub fn EvalRuntime.tick(mut rt: EvalRuntime, span: Span) fails { RhaiError } {
+    rt.op_count += 1u64
+    if rt.limits.max_operations > 0u64 && rt.op_count > rt.limits.max_operations {
+        fail RhaiError.at_span(
+            RhaiErrorKind.TooManyOperations,
+            "exceeded maximum operations limit (${rt.limits.max_operations})",
+            span,
+        )
+    }
+}
+
+/// Checks string byte length against `limits.max_string_size`.
+pub fn EvalRuntime.check_string_len(rt: EvalRuntime, len: u64, span: Span) fails { RhaiError } {
+    if rt.limits.max_string_size > 0u64 && len > rt.limits.max_string_size {
+        fail RhaiError.at_span(
+            RhaiErrorKind.DataTooLarge,
+            "string size (${len}) exceeds max_string_size (${rt.limits.max_string_size})",
+            span,
+        )
+    }
+}
+
+/// Checks array element count against `limits.max_array_size`.
+pub fn EvalRuntime.check_array_len(rt: EvalRuntime, len: u64, span: Span) fails { RhaiError } {
+    if rt.limits.max_array_size > 0u64 && len > rt.limits.max_array_size {
+        fail RhaiError.at_span(
+            RhaiErrorKind.DataTooLarge,
+            "array size (${len}) exceeds max_array_size (${rt.limits.max_array_size})",
+            span,
+        )
+    }
+}
+
+/// Checks map entry count against `limits.max_map_size`.
+pub fn EvalRuntime.check_map_len(rt: EvalRuntime, len: u64, span: Span) fails { RhaiError } {
+    if rt.limits.max_map_size > 0u64 && len > rt.limits.max_map_size {
+        fail RhaiError.at_span(
+            RhaiErrorKind.DataTooLarge,
+            "map size (${len}) exceeds max_map_size (${rt.limits.max_map_size})",
+            span,
+        )
+    }
+}
+
+/// Recursively verifies cumulative `(array_elems, map_entries, string_bytes)` against `Limits`
+/// to prevent nested container memory bombs (e.g. `a = [a, a]`).
+pub fn EvalRuntime.check_data_size(rt: EvalRuntime, v: Dynamic, span: Span) fails { RhaiError } {
+    if rt.limits.max_string_size == 0u64 && rt.limits.max_array_size == 0u64 && rt.limits.max_map_size == 0u64 {
+        return ()
+    }
+    let arr_total: u64 = 0u64
+    let map_total: u64 = 0u64
+    let str_total: u64 = 0u64
+    accum_data_size(rt.limits, v, mut arr_total, mut map_total, mut str_total, 0u64, span)?
+}
+
+priv fn accum_data_size(
+    lim: Limits,
+    v: Dynamic,
+    mut arr_total: u64,
+    mut map_total: u64,
+    mut str_total: u64,
+    depth: u64,
+    span: Span,
+) fails { RhaiError } {
+    if depth > 256u64 {
+        fail RhaiError.at_span(RhaiErrorKind.DataTooLarge, "data nesting exceeds safe limit", span)
+    }
+    match v {
+        .String(s) => {
+            if lim.max_string_size > 0u64 {
+                str_total += s.len()
+                if str_total > lim.max_string_size {
+                    fail RhaiError.at_span(
+                        RhaiErrorKind.DataTooLarge,
+                        "string data size exceeds max_string_size (${lim.max_string_size})",
+                        span,
+                    )
+                }
+            }
+        },
+        .Blob(bs) => {
+            if lim.max_array_size > 0u64 {
+                arr_total += bs.len()
+                if arr_total > lim.max_array_size {
+                    fail RhaiError.at_span(
+                        RhaiErrorKind.DataTooLarge,
+                        "blob size exceeds max_array_size (${lim.max_array_size})",
+                        span,
+                    )
+                }
+            }
+        },
+        .Array(xs) => {
+            if lim.max_array_size > 0u64 {
+                arr_total += xs.len()
+                if arr_total > lim.max_array_size {
+                    fail RhaiError.at_span(
+                        RhaiErrorKind.DataTooLarge,
+                        "array size exceeds max_array_size (${lim.max_array_size})",
+                        span,
+                    )
+                }
+            }
+            for i in 0u64..xs.len() {
+                accum_data_size(lim, xs[i], mut arr_total, mut map_total, mut str_total, depth + 1u64, span)?
+            }
+        },
+        .Map(m) => {
+            let entries: Vec<(str, Dynamic)> = m.entries()
+            if lim.max_map_size > 0u64 {
+                map_total += entries.len()
+                if map_total > lim.max_map_size {
+                    fail RhaiError.at_span(
+                        RhaiErrorKind.DataTooLarge,
+                        "map size exceeds max_map_size (${lim.max_map_size})",
+                        span,
+                    )
+                }
+            }
+            for i in 0u64..entries.len() {
+                accum_data_size(lim, entries[i].1, mut arr_total, mut map_total, mut str_total, depth + 1u64, span)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn EvalRuntime.frame_base(rt: EvalRuntime) -> u64 {
+    if rt.frame_bases.is_empty() {
+        0u64
+    } else {
+        rt.frame_bases[rt.frame_bases.len() - 1u64]
+    }
+}
+
+priv fn EvalRuntime.find_var_idx(rt: EvalRuntime, name: str) -> Option<u64> {
+    let base: u64 = rt.frame_base()
+    let i: u64 = rt.env.len()
+    while i > base {
+        i -= 1u64
+        if rt.env[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn EvalRuntime.has_var(rt: EvalRuntime, name: str) -> bool {
+    rt.find_var_idx(name) is .Some(_)
+}
+
+pub fn EvalRuntime.is_var_shared(rt: EvalRuntime, name: str) -> bool {
+    match rt.find_var_idx(name) {
+        .Some(idx) => rt.env[idx].cell_id is .Some(_),
+        .None => false,
+    }
+}
+
+priv fn EvalRuntime.read_binding(rt: EvalRuntime, idx: u64) -> Dynamic {
+    match rt.env[idx].cell_id {
+        .Some(cid) => {
+            if cid < rt.shared_cells.len() {
+                rt.shared_cells[cid].clone()
+            } else {
+                rt.env[idx].value.clone()
+            }
+        },
+        .None => rt.env[idx].value.clone(),
+    }
+}
+
+priv fn EvalRuntime.write_binding(mut rt: EvalRuntime, idx: u64, move val: Dynamic) {
+    match rt.env[idx].cell_id {
+        .Some(cid) => {
+            if cid < rt.shared_cells.len() {
+                rt.shared_cells[cid] = move val
+            } else {
+                rt.env[idx].value = move val
+            }
+        },
+        .None => {
+            rt.env[idx].value = move val
+        },
+    }
+}
+
+priv fn EvalRuntime.promote_binding_to_cell(mut rt: EvalRuntime, idx: u64) -> u64 {
+    match rt.env[idx].cell_id {
+        .Some(cid) => cid,
+        .None => {
+            let cid: u64 = rt.shared_cells.len()
+            let cur: Dynamic = rt.env[idx].value.clone()
+            rt.shared_cells.push(move cur)
+            rt.env[idx].cell_id = .Some(cid)
+            cid
+        },
+    }
+}
+
+priv fn EvalRuntime.push_var(mut rt: EvalRuntime, name: str, move val: Dynamic, is_const: bool) {
+    rt.env.push(VarBinding {
+        name: name.clone(),
+        is_const,
+        cell_id: .None,
+        value: move val,
+    })
+}
+
+/// Loads `Scope` entries into the top-level frame of `rt`.
+pub fn EvalRuntime.load_scope(mut rt: EvalRuntime, scope: Scope) {
+    rt.env.clear()
+    rt.frame_bases.clear()
+    rt.this_stack.clear()
+    for i in 0u64..scope.entries.len() {
+        rt.push_var(scope.entries[i].name, scope.entries[i].value.clone(), scope.entries[i].is_const)
+    }
+}
+
+/// Syncs top-level `rt.env` bindings back into `scope`.
+pub fn EvalRuntime.save_scope(rt: EvalRuntime, mut scope: Scope) {
+    scope.entries.clear()
+    for i in 0u64..rt.env.len() {
+        let val: Dynamic = rt.read_binding(i)
+        scope.entries.push(ScopeEntry {
+            name: rt.env[i].name.clone(),
+            value: move val,
+            is_const: rt.env[i].is_const,
+        })
+    }
+}
+
+/// Registers an AST in `rt.ast_store` and returns its `ast_id`.
+pub fn EvalRuntime.register_ast(mut rt: EvalRuntime, ast: Ast) -> u64 {
+    let id: u64 = rt.ast_store.len()
+    rt.ast_store.push(ast.clone())
+    id
+}
+
+/// Evaluates the root statements of `rt.ast_store[ast_id]` and returns the final `Dynamic` result.
+pub fn eval_ast_root(mut rt: EvalRuntime, ast_id: u64) -> Dynamic fails { RhaiError } {
+    let prev_ast: u64 = rt.active_ast_id
+    rt.active_ast_id = ast_id
+    rt.op_count = 0u64
+    rt.call_level = 0u64
+    rt.current_err = .None
+    rt.current_thrown = .None
+
+    let stmts: Vec<u64> = rt.ast_store[ast_id].root_stmts.clone()
+    let last: Dynamic = Dynamic.Unit
+    for i in 0u64..stmts.len() {
+        let flow: EvalFlow = eval_stmt(mut rt, ast_id, stmts[i])?
+        match flow {
+            .Val(v) => { last = move v },
+            .Return(v) => {
+                rt.active_ast_id = prev_ast
+                return v
+            },
+            .Thrown(v, sp) => {
+                rt.active_ast_id = prev_ast
+                fail RhaiError.at_span(RhaiErrorKind.RuntimeThrow, v.to_display_string(), sp)
+            },
+            .Break(_) => {
+                rt.active_ast_id = prev_ast
+                fail RhaiError.runtime(RhaiErrorKind.LoopBreakOutsideLoop, "'break' outside loop")
+            },
+            .Continue => {
+                rt.active_ast_id = prev_ast
+                fail RhaiError.runtime(RhaiErrorKind.LoopBreakOutsideLoop, "'continue' outside loop")
+            },
+        }
+    }
+    rt.active_ast_id = prev_ast
+    last
+}
+
+/// Evaluates a single statement inside `ast_id`.
+priv fn eval_stmt(mut rt: EvalRuntime, ast_id: u64, stmt_id: u64) -> EvalFlow fails { RhaiError } {
+    let stmt: Stmt = rt.ast_store[ast_id].stmts[stmt_id].clone()
+    match stmt {
+        .Let { name, init, is_const, span } => {
+            rt.tick(span)?
+            let val: Dynamic = match init {
+                .None => Dynamic.Unit,
+                .Some(eid) => {
+                    let f: EvalFlow = eval_expr(mut rt, ast_id, eid)?
+                    match f {
+                        .Val(v) => v,
+                        other => return other,
+                    }
+                },
+            }
+            rt.check_data_size(val, span)?
+            rt.push_var(name, move val, is_const)
+            EvalFlow.Val(Dynamic.Unit)
+        },
+        .Assign { target, op, value, span } => {
+            rt.tick(span)?
+            eval_assign_stmt(mut rt, ast_id, target, op, value, span)?
+        },
+        .Expr { expr, span } => {
+            rt.tick(span)?
+            eval_expr(mut rt, ast_id, expr)?
+        },
+    }
+}
+
+/// Evaluates a simple or compound assignment statement.
+priv fn eval_assign_stmt(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    target_id: u64,
+    op: AssignOp,
+    value_id: u64,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    // Handle `??=` short-circuiting before evaluating RHS
+    if op is .NullCoalesceAssign {
+        let cur_flow: EvalFlow = eval_expr(mut rt, ast_id, target_id)?
+        let cur_val: Dynamic = match cur_flow {
+            .Val(v) => v,
+            other => return other,
+        }
+        if !cur_val.is_unit() {
+            return EvalFlow.Val(Dynamic.Unit)
+        }
+        let rhs_flow: EvalFlow = eval_expr(mut rt, ast_id, value_id)?
+        let rhs_val: Dynamic = match rhs_flow {
+            .Val(v) => v,
+            other => return other,
+        }
+        rt.check_data_size(rhs_val, span)?
+        assign_lvalue(mut rt, ast_id, target_id, move rhs_val, span)?
+        return EvalFlow.Val(Dynamic.Unit)
+    }
+
+    // Handle string/array slice assignment `s[1..3] = "xyz"`
+    let is_slice_target: bool = rt.ast_store[ast_id].exprs[target_id] is .Slice { .. }
+    if is_slice_target {
+        if !(op is .Assign) {
+            fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "compound assignment is not supported on slices", span)
+        }
+        let rhs_flow: EvalFlow = eval_expr(mut rt, ast_id, value_id)?
+        let rhs_val: Dynamic = match rhs_flow {
+            .Val(v) => v,
+            other => return other,
+        }
+        assign_slice_lvalue(mut rt, ast_id, target_id, move rhs_val, span)?
+        return EvalFlow.Val(Dynamic.Unit)
+    }
+
+    let rhs_flow: EvalFlow = eval_expr(mut rt, ast_id, value_id)?
+    let rhs_val: Dynamic = match rhs_flow {
+        .Val(v) => v,
+        other => return other,
+    }
+
+    let new_val: Dynamic = match op {
+        .Assign => move rhs_val,
+        _ => {
+            let cur_flow: EvalFlow = eval_expr(mut rt, ast_id, target_id)?
+            let cur_val: Dynamic = match cur_flow {
+                .Val(v) => v,
+                other => return other,
+            }
+            apply_compound_assign(mut rt, op, cur_val, rhs_val, span)?
+        },
+    }
+    rt.check_data_size(new_val, span)?
+    assign_lvalue(mut rt, ast_id, target_id, move new_val, span)?
+    EvalFlow.Val(Dynamic.Unit)
+}
+
+priv fn apply_compound_assign(
+    mut rt: EvalRuntime,
+    op: AssignOp,
+    lhs: Dynamic,
+    rhs: Dynamic,
+    span: Span,
+) -> Dynamic fails { RhaiError } {
+    match op {
+        .AddAssign => {
+            // Rhai special cases: `arr += elem` pushes elem, `arr += arr2` appends, `char += char` becomes String!
+            match (lhs, rhs) {
+                (.Array(xs), .Array(ys)) => {
+                    let out: Vec<Dynamic> = xs.clone()
+                    for i in 0u64..ys.len() {
+                        out.push(ys[i].clone())
+                    }
+                    rt.check_array_len(out.len(), span)?
+                    Dynamic.Array(move out)
+                },
+                (.Array(xs), other) => {
+                    let out: Vec<Dynamic> = xs.clone()
+                    out.push(other.clone())
+                    rt.check_array_len(out.len(), span)?
+                    Dynamic.Array(move out)
+                },
+                (.Char(c1), .Char(c2)) => {
+                    let s: str = std.text.from_scalar(c1)
+                    s.push(std.text.from_scalar(c2))
+                    rt.check_string_len(s.len(), span)?
+                    Dynamic.String(move s)
+                },
+                (.Char(c1), .String(s2)) => {
+                    let s: str = std.text.from_scalar(c1)
+                    s.push(s2)
+                    rt.check_string_len(s.len(), span)?
+                    Dynamic.String(move s)
+                },
+                (.Map(m1), .Map(m2)) => {
+                    let out: RhaiMap = m1.clone()
+                    out.mixin(m2)
+                    rt.check_map_len(out.len(), span)?
+                    Dynamic.Map(move out)
+                },
+                (.Blob(b1), .Blob(b2)) => {
+                    let out: Vec<u8> = b1.clone()
+                    for i in 0u64..b2.len() { out.push(b2[i]) }
+                    rt.check_array_len(out.len(), span)?
+                    Dynamic.Blob(move out)
+                },
+                (.Blob(b1), .Int(n)) => {
+                    let out: Vec<u8> = b1.clone()
+                    out.push(n.to_u8())
+                    rt.check_array_len(out.len(), span)?
+                    Dynamic.Blob(move out)
+                },
+                (a, b) => eval_binop(mut rt, BinOp.Add, a, b, span)?,
+            }
+        },
+        .SubAssign => eval_binop(mut rt, BinOp.Sub, lhs, rhs, span)?,
+        .MulAssign => eval_binop(mut rt, BinOp.Mul, lhs, rhs, span)?,
+        .DivAssign => eval_binop(mut rt, BinOp.Div, lhs, rhs, span)?,
+        .ModAssign => eval_binop(mut rt, BinOp.Mod, lhs, rhs, span)?,
+        .PowAssign => eval_binop(mut rt, BinOp.Pow, lhs, rhs, span)?,
+        .BitAndAssign => eval_binop(mut rt, BinOp.BitAnd, lhs, rhs, span)?,
+        .BitOrAssign => eval_binop(mut rt, BinOp.BitOr, lhs, rhs, span)?,
+        .BitXorAssign => eval_binop(mut rt, BinOp.BitXor, lhs, rhs, span)?,
+        .ShlAssign => eval_binop(mut rt, BinOp.Shl, lhs, rhs, span)?,
+        .ShrAssign => eval_binop(mut rt, BinOp.Shr, lhs, rhs, span)?,
+        _ => rhs,
+    }
+}
+
+/// Checks if the root variable of an lvalue is `const` (forbids mutation).
+priv fn check_lvalue_mutable(rt: EvalRuntime, ast_id: u64, target_id: u64, span: Span) fails { RhaiError } {
+    match rt.ast_store[ast_id].exprs[target_id] {
+        .Var(name) => {
+            match rt.find_var_idx(name) {
+                .Some(idx) => {
+                    if rt.env[idx].is_const {
+                        fail RhaiError.at_span(RhaiErrorKind.AssignmentToConstant, "cannot modify constant '${name}'", span)
+                    }
+                },
+                .None => fail RhaiError.at_span(RhaiErrorKind.VariableNotFound, "variable '${name}' not found", span),
+            }
+        },
+        .This => {
+            if rt.this_stack.is_empty() || (rt.this_stack[rt.this_stack.len() - 1u64] is .None) {
+                fail RhaiError.at_span(RhaiErrorKind.UnboundThis, "'this' is not bound", span)
+            }
+        },
+        .Prop { target, .. } => check_lvalue_mutable(rt, ast_id, target, span)?,
+        .Index { target, .. } => check_lvalue_mutable(rt, ast_id, target, span)?,
+        .Slice { target, .. } => check_lvalue_mutable(rt, ast_id, target, span)?,
+        _ => {},
+    }
+}
+
+/// Writes `new_val` back to an assignable lvalue (`Var`, `This`, `Prop`, or `Index` chain).
+priv fn assign_lvalue(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    target_id: u64,
+    move new_val: Dynamic,
+    span: Span,
+) fails { RhaiError } {
+    let expr: Expr = rt.ast_store[ast_id].exprs[target_id].clone()
+    match expr {
+        .Var(name) => {
+            match rt.find_var_idx(name) {
+                .Some(idx) => {
+                    if rt.env[idx].is_const {
+                        fail RhaiError.at_span(RhaiErrorKind.AssignmentToConstant, "cannot assign to constant '${name}'", span)
+                    }
+                    rt.write_binding(idx, move new_val)
+                },
+                .None => fail RhaiError.at_span(RhaiErrorKind.VariableNotFound, "variable '${name}' not found", span),
+            }
+        },
+        .This => {
+            if rt.this_stack.is_empty() || (rt.this_stack[rt.this_stack.len() - 1u64] is .None) {
+                fail RhaiError.at_span(RhaiErrorKind.UnboundThis, "'this' is not bound", span)
+            }
+            let top: u64 = rt.this_stack.len() - 1u64
+            rt.this_stack[top] = .Some(move new_val)
+        },
+        .Prop { target, name, .. } => {
+            check_lvalue_mutable(rt, ast_id, target, span)?
+            let container_flow: EvalFlow = eval_expr(mut rt, ast_id, target)?
+            let container: Dynamic = match container_flow {
+                .Val(v) => v,
+                _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid assignment target", span),
+            }
+            match move container {
+                .Map(m) => {
+                    m.insert(name.clone(), move new_val)
+                    rt.check_map_len(m.len(), span)?
+                    assign_lvalue(mut rt, ast_id, target, Dynamic.Map(move m), span)?
+                },
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot set property '${name}' on ${other.type_name()}", span),
+            }
+        },
+        .Index { target, index, .. } => {
+            check_lvalue_mutable(rt, ast_id, target, span)?
+            let container_flow: EvalFlow = eval_expr(mut rt, ast_id, target)?
+            let container: Dynamic = match container_flow {
+                .Val(v) => v,
+                _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid index target", span),
+            }
+            let idx_flow: EvalFlow = eval_expr(mut rt, ast_id, index)?
+            let idx_val: Dynamic = match idx_flow {
+                .Val(v) => v,
+                _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid index expression", span),
+            }
+            let updated: Dynamic = set_indexed_value(mut rt, move container, idx_val, move new_val, span)?
+            assign_lvalue(mut rt, ast_id, target, move updated, span)?
+        },
+        _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "expression is not assignable", span),
+    }
+}
+
+/// Writes `new_val` into a slice lvalue `s[start..end] = "abc"` or `arr[start..end] = [...]`.
+priv fn assign_slice_lvalue(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    target_id: u64,
+    move new_val: Dynamic,
+    span: Span,
+) fails { RhaiError } {
+    let expr: Expr = rt.ast_store[ast_id].exprs[target_id].clone()
+    match expr {
+        .Slice { target, start, end, inclusive } => {
+            check_lvalue_mutable(rt, ast_id, target, span)?
+            let container_flow: EvalFlow = eval_expr(mut rt, ast_id, target)?
+            let container: Dynamic = match container_flow {
+                .Val(v) => v,
+                _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid slice target", span),
+            }
+            let start_opt: Option<i64> = match start {
+                .None => .None,
+                .Some(sid) => {
+                    let sf: EvalFlow = eval_expr(mut rt, ast_id, sid)?
+                    match sf {
+                        .Val(.Int(n)) => .Some(n),
+                        _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "slice start must be an integer", span),
+                    }
+                },
+            }
+            let end_opt: Option<i64> = match end {
+                .None => .None,
+                .Some(eid) => {
+                    let ef: EvalFlow = eval_expr(mut rt, ast_id, eid)?
+                    match ef {
+                        .Val(.Int(n)) => .Some(n),
+                        _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "slice end must be an integer", span),
+                    }
+                },
+            }
+            match container {
+                .String(s) => {
+                    let repl: str = match new_val {
+                        .String(rs) => rs,
+                        .Char(c) => std.text.from_scalar(c),
+                        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot assign ${other.type_name()} to string slice", span),
+                    }
+                    let updated: str = replace_string_slice(s, start_opt, end_opt, inclusive, repl)
+                    rt.check_string_len(updated.len(), span)?
+                    assign_lvalue(mut rt, ast_id, target, Dynamic.String(move updated), span)?
+                },
+                .Array(xs) => {
+                    let repl_arr: Vec<Dynamic> = match new_val {
+                        .Array(rs) => rs,
+                        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot assign ${other.type_name()} to array slice", span),
+                    }
+                    let (lo, hi): (u64, u64) = resolve_slice_bounds(xs.len(), start_opt, end_opt, inclusive)
+                    let out: Vec<Dynamic> = Vec.with_capacity(xs.len() + repl_arr.len())
+                    for i in 0u64..lo { out.push(xs[i].clone()) }
+                    for i in 0u64..repl_arr.len() { out.push(repl_arr[i].clone()) }
+                    for i in hi..xs.len() { out.push(xs[i].clone()) }
+                    rt.check_array_len(out.len(), span)?
+                    assign_lvalue(mut rt, ast_id, target, Dynamic.Array(move out), span)?
+                },
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot slice-assign ${other.type_name()}", span),
+            }
+        },
+        _ => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid slice target", span),
+    }
+}
+
+/// Resolves a Rhai index (supporting negative indices from the end) into `[0, len)`.
+pub fn resolve_rhai_index(len: u64, idx: i64) -> Option<u64> {
+    let resolved: i64 = if idx < 0i64 { len.to_i64() + idx } else { idx }
+    if resolved < 0i64 || resolved.to_u64() >= len {
+        .None
+    } else {
+        .Some(resolved.to_u64())
+    }
+}
+
+/// Resolves Rhai slice bounds `(lo, hi)` (clamped to `[0, len]`, `lo <= hi`).
+pub fn resolve_slice_bounds(len: u64, start: Option<i64>, end: Option<i64>, inclusive: bool) -> (u64, u64) {
+    let ilen: i64 = len.to_i64()
+    let s_raw: i64 = match start {
+        .None => 0i64,
+        .Some(v) => if v < 0i64 { ilen + v } else { v },
+    }
+    let lo: u64 = if s_raw <= 0i64 { 0u64 } else if s_raw >= ilen { len } else { s_raw.to_u64() }
+
+    let e_raw: i64 = match end {
+        .None => ilen,
+        .Some(v) => {
+            let base: i64 = if v < 0i64 { ilen + v } else { v }
+            if inclusive { base + 1i64 } else { base }
+        },
+    }
+    let hi: u64 = if e_raw <= 0i64 { 0u64 } else if e_raw >= ilen { len } else { e_raw.to_u64() }
+    if hi < lo { (lo, lo) } else { (lo, hi) }
+}
+
+/// Replaces char range `[start..end]` (or inclusive) in UTF-8 string `s` with `repl`.
+pub fn replace_string_slice(s: str, start: Option<i64>, end: Option<i64>, inclusive: bool, repl: str) -> str {
+    let chars: Vec<u32> = str_to_scalars(s)
+    let (lo, hi): (u64, u64) = resolve_slice_bounds(chars.len(), start, end, inclusive)
+    let out: str = ""
+    for i in 0u64..lo { std.text.push_scalar(mut out, chars[i]) }
+    out.push(repl)
+    for i in hi..chars.len() { std.text.push_scalar(mut out, chars[i]) }
+    out
+}
+
+/// Extracts char range `[start..end]` (or inclusive) from UTF-8 string `s`.
+pub fn slice_string_chars(s: str, start: Option<i64>, end: Option<i64>, inclusive: bool) -> str {
+    let chars: Vec<u32> = str_to_scalars(s)
+    let (lo, hi): (u64, u64) = resolve_slice_bounds(chars.len(), start, end, inclusive)
+    let out: str = ""
+    for i in lo..hi { std.text.push_scalar(mut out, chars[i]) }
+    out
+}
+
+/// Decodes a UTF-8 string into its Unicode scalar code points.
+pub fn str_to_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, i)
+        let cp: u32 = dec.c
+        out.push(cp)
+        i += dec.len
+    }
+    out
+}
+
+priv fn set_indexed_value(
+    mut rt: EvalRuntime,
+    move container: Dynamic,
+    idx_val: Dynamic,
+    move new_val: Dynamic,
+    span: Span,
+) -> Dynamic fails { RhaiError } {
+    match move container {
+        .Array(xs) => {
+            match idx_val {
+                .Int(idx) => {
+                    match resolve_rhai_index(xs.len(), idx) {
+                        .Some(i) => {
+                            xs[i] = move new_val
+                            Dynamic.Array(move xs)
+                        },
+                        .None => fail RhaiError.at_span(RhaiErrorKind.IndexOutOfBounds, "array index ${idx} out of bounds (len ${xs.len()})", span),
+                    }
+                },
+                .Range(s, e, incl) => {
+                    let repl_arr: Vec<Dynamic> = match new_val {
+                        .Array(rs) => rs,
+                        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot assign ${other.type_name()} to array range", span),
+                    }
+                    let (lo, hi): (u64, u64) = resolve_slice_bounds(xs.len(), .Some(s), .Some(e), incl)
+                    let out: Vec<Dynamic> = Vec.with_capacity(xs.len() + repl_arr.len())
+                    for i in 0u64..lo { out.push(xs[i].clone()) }
+                    for i in 0u64..repl_arr.len() { out.push(repl_arr[i].clone()) }
+                    for i in hi..xs.len() { out.push(xs[i].clone()) }
+                    rt.check_array_len(out.len(), span)?
+                    Dynamic.Array(move out)
+                },
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "array index must be integer or range, found ${other.type_name()}", span),
+            }
+        },
+        .Map(m) => {
+            match idx_val {
+                .String(k) => {
+                    m.insert(k.clone(), move new_val)
+                    rt.check_map_len(m.len(), span)?
+                    Dynamic.Map(move m)
+                },
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "map key must be string, found ${other.type_name()}", span),
+            }
+        },
+        .String(s) => {
+            match idx_val {
+                .Int(idx) => {
+                    let chars: Vec<u32> = str_to_scalars(s)
+                    match resolve_rhai_index(chars.len(), idx) {
+                        .Some(i) => {
+                            let repl_cp: u32 = match new_val {
+                                .Char(c) => c,
+                                .String(rs) if std.text.char_count(rs) == 1u64 => std.text.decode_char(rs, 0u64).c,
+                                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot assign ${other.type_name()} to string char index", span),
+                            }
+                            chars[i] = repl_cp
+                            let out: str = ""
+                            for j in 0u64..chars.len() { std.text.push_scalar(mut out, chars[j]) }
+                            rt.check_string_len(out.len(), span)?
+                            Dynamic.String(move out)
+                        },
+                        .None => fail RhaiError.at_span(RhaiErrorKind.IndexOutOfBounds, "string index ${idx} out of bounds (len ${chars.len()})", span),
+                    }
+                },
+                .Range(st, en, incl) => {
+                    let repl: str = match new_val {
+                        .String(rs) => rs,
+                        .Char(c) => std.text.from_scalar(c),
+                        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot assign ${other.type_name()} to string slice", span),
+                    }
+                    let updated: str = replace_string_slice(s, .Some(st), .Some(en), incl, repl)
+                    rt.check_string_len(updated.len(), span)?
+                    Dynamic.String(move updated)
+                },
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string index must be integer or range, found ${other.type_name()}", span),
+            }
+        },
+        .Blob(bs) => {
+            match idx_val {
+                .Int(idx) => {
+                    match resolve_rhai_index(bs.len(), idx) {
+                        .Some(i) => {
+                            let bv: u8 = match new_val {
+                                .Int(n) => n.to_u8(),
+                                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "blob byte must be integer, found ${other.type_name()}", span),
+                            }
+                            bs[i] = bv
+                            Dynamic.Blob(move bs)
+                        },
+                        .None => fail RhaiError.at_span(RhaiErrorKind.IndexOutOfBounds, "blob index ${idx} out of bounds (len ${bs.len()})", span),
+                    }
+                },
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "blob index must be integer, found ${other.type_name()}", span),
+            }
+        },
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot index-assign into ${other.type_name()}", span),
+    }
+}
+
+/// Evaluates an expression node inside `ast_id`.
+pub fn eval_expr(mut rt: EvalRuntime, ast_id: u64, expr_id: u64) -> EvalFlow fails { RhaiError } {
+    let span: Span = rt.ast_store[ast_id].expr_span(expr_id)
+    rt.tick(span)?
+    let expr: Expr = rt.ast_store[ast_id].exprs[expr_id].clone()
+
+    match expr {
+        .Lit(lit) => EvalFlow.Val(lit_to_dynamic(lit)),
+        .Var(name) => {
+            match rt.find_var_idx(name) {
+                .Some(idx) => EvalFlow.Val(rt.read_binding(idx)),
+                .None => {
+                    // Rhai allows referencing a defined script function name directly as a FnPtr (`let f = foo;`)
+                    if ast_has_any_fn(rt.ast_store[ast_id], name) {
+                        EvalFlow.Val(Dynamic.FnPtr(name.clone()))
+                    } else {
+                        fail RhaiError.at_span(RhaiErrorKind.VariableNotFound, "variable '${name}' not found", span)
+                    }
+                },
+            }
+        },
+        .This => {
+            if rt.this_stack.is_empty() {
+                fail RhaiError.at_span(RhaiErrorKind.UnboundThis, "'this' is not bound", span)
+            }
+            match rt.this_stack[rt.this_stack.len() - 1u64] {
+                .Some(v) => EvalFlow.Val(v.clone()),
+                .None => fail RhaiError.at_span(RhaiErrorKind.UnboundThis, "'this' is not bound", span),
+            }
+        },
+        .InterpString(parts) => {
+            let out: str = ""
+            for i in 0u64..parts.len() {
+                let pf: EvalFlow = eval_expr(mut rt, ast_id, parts[i])?
+                let pv: Dynamic = match pf {
+                    .Val(v) => v,
+                    other => return other,
+                }
+                out.push(pv.to_display_string())
+                rt.check_string_len(out.len(), span)?
+            }
+            EvalFlow.Val(Dynamic.String(move out))
+        },
+        .Array(items) => {
+            rt.check_array_len(items.len(), span)?
+            let out: Vec<Dynamic> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let f: EvalFlow = eval_expr(mut rt, ast_id, items[i])?
+                match f {
+                    .Val(v) => out.push(move v),
+                    other => return other,
+                }
+            }
+            let dv: Dynamic = Dynamic.Array(move out)
+            rt.check_data_size(dv, span)?
+            EvalFlow.Val(move dv)
+        },
+        .Map(entries) => {
+            let m: RhaiMap = RhaiMap.new()
+            for i in 0u64..entries.len() {
+                let f: EvalFlow = eval_expr(mut rt, ast_id, entries[i].1)?
+                match f {
+                    .Val(v) => {
+                        m.insert(entries[i].0.clone(), move v)
+                        rt.check_map_len(m.len(), span)?
+                    },
+                    other => return other,
+                }
+            }
+            let dv: Dynamic = Dynamic.Map(move m)
+            rt.check_data_size(dv, span)?
+            EvalFlow.Val(move dv)
+        },
+        .Unary { op, expr: inner } => {
+            let f: EvalFlow = eval_expr(mut rt, ast_id, inner)?
+            let v: Dynamic = match f {
+                .Val(x) => x,
+                other => return other,
+            }
+            EvalFlow.Val(eval_unop(op, v, span)?)
+        },
+        .Binary { op, left, right } => eval_binary_expr(mut rt, ast_id, op, left, right, span)?,
+        .Index { target, index, optional } => {
+            let tf: EvalFlow = eval_expr(mut rt, ast_id, target)?
+            let tv: Dynamic = match tf {
+                .Val(v) => v,
+                other => return other,
+            }
+            if optional && tv.is_unit() {
+                return EvalFlow.Val(Dynamic.Unit)
+            }
+            let idxf: EvalFlow = eval_expr(mut rt, ast_id, index)?
+            let idxv: Dynamic = match idxf {
+                .Val(v) => v,
+                other => return other,
+            }
+            EvalFlow.Val(eval_index_get(tv, idxv, optional, span)?)
+        },
+        .Slice { target, start, end, inclusive } => {
+            let tf: EvalFlow = eval_expr(mut rt, ast_id, target)?
+            let tv: Dynamic = match tf {
+                .Val(v) => v,
+                other => return other,
+            }
+            let start_opt: Option<i64> = match start {
+                .None => .None,
+                .Some(sid) => {
+                    let sf: EvalFlow = eval_expr(mut rt, ast_id, sid)?
+                    match sf {
+                        .Val(.Int(n)) => .Some(n),
+                        .Val(other) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "slice start must be integer, found ${other.type_name()}", span),
+                        other => return other,
+                    }
+                },
+            }
+            let end_opt: Option<i64> = match end {
+                .None => .None,
+                .Some(eid) => {
+                    let ef: EvalFlow = eval_expr(mut rt, ast_id, eid)?
+                    match ef {
+                        .Val(.Int(n)) => .Some(n),
+                        .Val(other) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "slice end must be integer, found ${other.type_name()}", span),
+                        other => return other,
+                    }
+                },
+            }
+            match tv {
+                .String(s) => EvalFlow.Val(Dynamic.String(slice_string_chars(s, start_opt, end_opt, inclusive))),
+                .Array(xs) => {
+                    let (lo, hi): (u64, u64) = resolve_slice_bounds(xs.len(), start_opt, end_opt, inclusive)
+                    let out: Vec<Dynamic> = Vec.with_capacity(hi - lo)
+                    for i in lo..hi { out.push(xs[i].clone()) }
+                    EvalFlow.Val(Dynamic.Array(move out))
+                },
+                .Blob(bs) => {
+                    let (lo, hi): (u64, u64) = resolve_slice_bounds(bs.len(), start_opt, end_opt, inclusive)
+                    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+                    for i in lo..hi { out.push(bs[i]) }
+                    EvalFlow.Val(Dynamic.Blob(move out))
+                },
+                other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot slice ${other.type_name()}", span),
+            }
+        },
+        .Prop { target, name, optional } => {
+            let tf: EvalFlow = eval_expr(mut rt, ast_id, target)?
+            let tv: Dynamic = match tf {
+                .Val(v) => v,
+                other => return other,
+            }
+            if optional && tv.is_unit() {
+                return EvalFlow.Val(Dynamic.Unit)
+            }
+            EvalFlow.Val(eval_prop_get(tv, name, optional, span)?)
+        },
+        .Call { name, args } => eval_free_call(mut rt, ast_id, name, args, span)?,
+        .MethodCall { target, name, args, optional } => eval_method_call(mut rt, ast_id, target, name, args, optional, span)?,
+        .Closure { params, body } => {
+            let captures: Vec<CaptureEntry> = capture_closure_vars(mut rt, ast_id, body, params)
+            EvalFlow.Val(Dynamic.Closure(ClosureData {
+                fn_name: "",
+                params: move params,
+                ast_id,
+                body_id: body,
+                captures: move captures,
+                curried: Vec.new(),
+            }))
+        },
+        .Block(stmts) => eval_block(mut rt, ast_id, stmts)?,
+        .If { cond, then_branch, else_branch } => eval_if(mut rt, ast_id, cond, then_branch, else_branch, span)?,
+        .Switch { target, arms } => eval_switch(mut rt, ast_id, target, arms, span)?,
+        .While { cond, body } => eval_while(mut rt, ast_id, cond, body, span)?,
+        .DoWhile { body, cond, is_until } => eval_do_while(mut rt, ast_id, body, cond, is_until, span)?,
+        .Loop { body } => eval_loop(mut rt, ast_id, body, span)?,
+        .For { item_name, index_name, iter, body } => eval_for(mut rt, ast_id, item_name, index_name, iter, body, span)?,
+        .TryCatch { try_body, err_var, catch_body } => eval_try_catch(mut rt, ast_id, try_body, err_var, catch_body, span)?,
+        .Break(val_opt) => {
+            let val: Dynamic = match val_opt {
+                .None => Dynamic.Unit,
+                .Some(vid) => {
+                    let vf: EvalFlow = eval_expr(mut rt, ast_id, vid)?
+                    match vf {
+                        .Val(v) => v,
+                        other => return other,
+                    }
+                },
+            }
+            EvalFlow.Break(move val)
+        },
+        .Continue => EvalFlow.Continue,
+        .Return(val_opt) => {
+            let val: Dynamic = match val_opt {
+                .None => Dynamic.Unit,
+                .Some(vid) => {
+                    let vf: EvalFlow = eval_expr(mut rt, ast_id, vid)?
+                    match vf {
+                        .Val(v) => v,
+                        other => return other,
+                    }
+                },
+            }
+            EvalFlow.Return(move val)
+        },
+        .Throw(val_opt) => {
+            match val_opt {
+                .None => {
+                    // Bare `throw;` inside a `catch` block re-throws the original runtime error or thrown value!
+                    if rt.current_err is .Some(err) {
+                        fail err.clone()
+                    }
+                    if rt.current_thrown is .Some(pair) {
+                        return EvalFlow.Thrown(pair.0.clone(), pair.1)
+                    }
+                    EvalFlow.Thrown(Dynamic.Unit, span)
+                },
+                .Some(vid) => {
+                    let vf: EvalFlow = eval_expr(mut rt, ast_id, vid)?
+                    match vf {
+                        .Val(v) => EvalFlow.Thrown(move v, span),
+                        other => other,
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn lit_to_dynamic(lit: Literal) -> Dynamic {
+    match lit {
+        .Unit => Dynamic.Unit,
+        .Bool(b) => Dynamic.Bool(b),
+        .Int(n) => Dynamic.Int(n),
+        .Float(f) => Dynamic.Float(f),
+        .Char(c) => Dynamic.Char(c),
+        .Str(s) => Dynamic.String(s.clone()),
+    }
+}
+
+priv fn ast_has_any_fn(ast: Ast, name: str) -> bool {
+    for i in 0u64..ast.functions.len() {
+        if ast.functions[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates unary `-`, `+`, `!`.
+priv fn eval_unop(op: UnOp, v: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match op {
+        .Neg => match v {
+            .Int(n) => {
+                let res: i64 = try { n.checked_neg()? } catch {
+                    std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer negation overflow", span)
+                }
+                Dynamic.Int(res)
+            },
+            .Float(f) => Dynamic.Float(-f),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot negate ${other.type_name()}", span),
+        },
+        .Pos => match v {
+            .Int(n) => Dynamic.Int(n),
+            .Float(f) => Dynamic.Float(f),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "unary '+' requires number, found ${other.type_name()}", span),
+        },
+        .Not => match v {
+            .Bool(b) => Dynamic.Bool(!b),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "unary '!' requires bool, found ${other.type_name()}", span),
+        },
+    }
+}
+
+/// Evaluates binary expressions, handling short-circuiting for `&&`, `||`, and `??`.
+priv fn eval_binary_expr(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    op: BinOp,
+    left: u64,
+    right: u64,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    // Short-circuiting operators
+    if op is .LogAnd {
+        let lf: EvalFlow = eval_expr(mut rt, ast_id, left)?
+        let lv: Dynamic = match lf { .Val(v) => v, other => return other }
+        match lv {
+            .Bool(false) => return EvalFlow.Val(Dynamic.Bool(false)),
+            .Bool(true) => {
+                let rf: EvalFlow = eval_expr(mut rt, ast_id, right)?
+                let rv: Dynamic = match rf { .Val(v) => v, other => return other }
+                match rv {
+                    .Bool(b) => return EvalFlow.Val(Dynamic.Bool(b)),
+                    other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "'&&' right operand must be bool, found ${other.type_name()}", span),
+                }
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "'&&' left operand must be bool, found ${other.type_name()}", span),
+        }
+    }
+    if op is .LogOr {
+        let lf: EvalFlow = eval_expr(mut rt, ast_id, left)?
+        let lv: Dynamic = match lf { .Val(v) => v, other => return other }
+        match lv {
+            .Bool(true) => return EvalFlow.Val(Dynamic.Bool(true)),
+            .Bool(false) => {
+                let rf: EvalFlow = eval_expr(mut rt, ast_id, right)?
+                let rv: Dynamic = match rf { .Val(v) => v, other => return other }
+                match rv {
+                    .Bool(b) => return EvalFlow.Val(Dynamic.Bool(b)),
+                    other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "'||' right operand must be bool, found ${other.type_name()}", span),
+                }
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "'||' left operand must be bool, found ${other.type_name()}", span),
+        }
+    }
+    if op is .NullCoalesce {
+        let lf: EvalFlow = eval_expr(mut rt, ast_id, left)?
+        let lv: Dynamic = match lf { .Val(v) => v, other => return other }
+        if !lv.is_unit() {
+            return EvalFlow.Val(move lv)
+        }
+        return eval_expr(mut rt, ast_id, right)?
+    }
+
+    let lf: EvalFlow = eval_expr(mut rt, ast_id, left)?
+    let lv: Dynamic = match lf { .Val(v) => v, other => return other }
+    let rf: EvalFlow = eval_expr(mut rt, ast_id, right)?
+    let rv: Dynamic = match rf { .Val(v) => v, other => return other }
+    EvalFlow.Val(eval_binop(mut rt, op, lv, rv, span)?)
+}
+
+/// Evaluates eager binary operators (`+`, `-`, `*`, `/`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`,
+/// comparisons, `in`, `!in`, `..`, `..=`).
+pub fn eval_binop(mut rt: EvalRuntime, op: BinOp, a: Dynamic, b: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match op {
+        .Add => eval_add(mut rt, a, b, span)?,
+        .Sub => eval_sub(mut rt, a, b, span)?,
+        .Mul => eval_mul(a, b, span)?,
+        .Div => eval_div(a, b, span)?,
+        .Mod => eval_mod(a, b, span)?,
+        .Pow => eval_pow(a, b, span)?,
+        .BitAnd => match (a, b) {
+            (.Int(x), .Int(y)) => Dynamic.Int(x & y),
+            (.Bool(x), .Bool(y)) => Dynamic.Bool(x && y),
+            (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid '&' for ${x.type_name()} and ${y.type_name()}", span),
+        },
+        .BitOr => match (a, b) {
+            (.Int(x), .Int(y)) => Dynamic.Int(x | y),
+            (.Bool(x), .Bool(y)) => Dynamic.Bool(x || y),
+            (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid '|' for ${x.type_name()} and ${y.type_name()}", span),
+        },
+        .BitXor => match (a, b) {
+            (.Int(x), .Int(y)) => Dynamic.Int(x ^ y),
+            (.Bool(x), .Bool(y)) => Dynamic.Bool(x != y),
+            (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid '^' for ${x.type_name()} and ${y.type_name()}", span),
+        },
+        .Shl => match (a, b) {
+            (.Int(x), .Int(y)) => Dynamic.Int(eval_shift_left(x, y)),
+            (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid '<<' for ${x.type_name()} and ${y.type_name()}", span),
+        },
+        .Shr => match (a, b) {
+            (.Int(x), .Int(y)) => Dynamic.Int(eval_shift_right(x, y)),
+            (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "invalid '>>' for ${x.type_name()} and ${y.type_name()}", span),
+        },
+        .Eq => Dynamic.Bool(rhai_eq(a, b)),
+        .Ne => Dynamic.Bool(!rhai_eq(a, b)),
+        .Lt => Dynamic.Bool(rhai_ord_cmp(a, b, 0u8)),
+        .Le => Dynamic.Bool(rhai_ord_cmp(a, b, 1u8)),
+        .Gt => Dynamic.Bool(rhai_ord_cmp(a, b, 2u8)),
+        .Ge => Dynamic.Bool(rhai_ord_cmp(a, b, 3u8)),
+        .In => Dynamic.Bool(eval_in(a, b, span)?),
+        .NotIn => Dynamic.Bool(!eval_in(a, b, span)?),
+        .RangeExcl => match (a, b) {
+            (.Int(s), .Int(e)) => Dynamic.Range(s, e, false),
+            (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "range '..' requires integers, found ${x.type_name()} and ${y.type_name()}", span),
+        },
+        .RangeIncl => match (a, b) {
+            (.Int(s), .Int(e)) => Dynamic.Range(s, e, true),
+            (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "range '..=' requires integers, found ${x.type_name()} and ${y.type_name()}", span),
+        },
+        _ => Dynamic.Unit,
+    }
+}
+
+/// Rhai `<<` shift supporting negative counts (`x << -n` == `x >> n`) and over-shift to 0.
+priv fn eval_shift_left(x: i64, y: i64) -> i64 {
+    if y < 0i64 {
+        let neg: i64 = if y == std.i64.MIN { 64i64 } else { -y }
+        return eval_shift_right_pos(x, neg.to_u64())
+    }
+    let sh: u64 = y.to_u64()
+    if sh >= 64u64 { 0i64 } else { (x.to_u64() << sh).to_i64() }
+}
+
+/// Rhai `>>` arithmetic shift supporting negative counts (`x >> -n` == `x << n`).
+priv fn eval_shift_right(x: i64, y: i64) -> i64 {
+    if y < 0i64 {
+        let neg: i64 = if y == std.i64.MIN { 64i64 } else { -y }
+        return eval_shift_left(x, neg)
+    }
+    eval_shift_right_pos(x, y.to_u64())
+}
+
+priv fn eval_shift_right_pos(x: i64, sh: u64) -> i64 {
+    if sh >= 64u64 {
+        if x < 0i64 { -1i64 } else { 0i64 }
+    } else {
+        x >> sh.to_i64()
+    }
+}
+
+priv fn eval_add(mut rt: EvalRuntime, a: Dynamic, b: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try { x.checked_add(y)? } catch {
+                std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer addition overflow", span)
+            }
+            Dynamic.Int(r)
+        },
+        (.Float(x), .Float(y)) => Dynamic.Float(x + y),
+        (.Int(x), .Float(y)) => Dynamic.Float(x.to_f64() + y),
+        (.Float(x), .Int(y)) => Dynamic.Float(x + y.to_f64()),
+        (.String(s1), other) => {
+            let out: str = s1.clone()
+            out.push(other.to_display_string())
+            rt.check_string_len(out.len(), span)?
+            Dynamic.String(move out)
+        },
+        (other, .String(s2)) => {
+            let out: str = other.to_display_string()
+            out.push(s2)
+            rt.check_string_len(out.len(), span)?
+            Dynamic.String(move out)
+        },
+        (.Char(c1), .Char(c2)) => {
+            let out: str = std.text.from_scalar(c1)
+            out.push(std.text.from_scalar(c2))
+            rt.check_string_len(out.len(), span)?
+            Dynamic.String(move out)
+        },
+        (.Array(x), .Array(y)) => {
+            let out: Vec<Dynamic> = Vec.with_capacity(x.len() + y.len())
+            for i in 0u64..x.len() { out.push(x[i].clone()) }
+            for i in 0u64..y.len() { out.push(y[i].clone()) }
+            rt.check_array_len(out.len(), span)?
+            Dynamic.Array(move out)
+        },
+        (.Map(m1), .Map(m2)) => {
+            let out: RhaiMap = m1.clone()
+            out.mixin(m2)
+            rt.check_map_len(out.len(), span)?
+            Dynamic.Map(move out)
+        },
+        (.Blob(b1), .Blob(b2)) => {
+            let out: Vec<u8> = Vec.with_capacity(b1.len() + b2.len())
+            for i in 0u64..b1.len() { out.push(b1[i]) }
+            for i in 0u64..b2.len() { out.push(b2[i]) }
+            rt.check_array_len(out.len(), span)?
+            Dynamic.Blob(move out)
+        },
+        (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot add ${x.type_name()} and ${y.type_name()}", span),
+    }
+}
+
+priv fn eval_sub(mut rt: EvalRuntime, a: Dynamic, b: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try { x.checked_sub(y)? } catch {
+                std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer subtraction overflow", span)
+            }
+            Dynamic.Int(r)
+        },
+        (.Float(x), .Float(y)) => Dynamic.Float(x - y),
+        (.Int(x), .Float(y)) => Dynamic.Float(x.to_f64() - y),
+        (.Float(x), .Int(y)) => Dynamic.Float(x - y.to_f64()),
+        (.String(s1), .String(s2)) => {
+            let out: str = if s2.is_empty() { s1.clone() } else { s1.replace(s2, "") }
+            rt.check_string_len(out.len(), span)?
+            Dynamic.String(move out)
+        },
+        (.String(s1), .Char(c)) => {
+            let needle: str = std.text.from_scalar(c)
+            let out: str = s1.replace(needle, "")
+            rt.check_string_len(out.len(), span)?
+            Dynamic.String(move out)
+        },
+        (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot subtract ${y.type_name()} from ${x.type_name()}", span),
+    }
+}
+
+priv fn eval_mul(a: Dynamic, b: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: i64 = try { x.checked_mul(y)? } catch {
+                std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer multiplication overflow", span)
+            }
+            Dynamic.Int(r)
+        },
+        (.Float(x), .Float(y)) => Dynamic.Float(x * y),
+        (.Int(x), .Float(y)) => Dynamic.Float(x.to_f64() * y),
+        (.Float(x), .Int(y)) => Dynamic.Float(x * y.to_f64()),
+        (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot multiply ${x.type_name()} and ${y.type_name()}", span),
+    }
+}
+
+priv fn eval_div(a: Dynamic, b: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            if y == 0i64 {
+                fail RhaiError.at_span(RhaiErrorKind.DivisionByZero, "division by zero", span)
+            }
+            let r: i64 = try { x.checked_div(y)? } catch {
+                std.DivByZero {} => fail RhaiError.at_span(RhaiErrorKind.DivisionByZero, "division by zero", span),
+                std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer division overflow", span),
+            }
+            Dynamic.Int(r)
+        },
+        (.Float(x), .Float(y)) => Dynamic.Float(x / y),
+        (.Int(x), .Float(y)) => Dynamic.Float(x.to_f64() / y),
+        (.Float(x), .Int(y)) => Dynamic.Float(x / y.to_f64()),
+        (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot divide ${x.type_name()} by ${y.type_name()}", span),
+    }
+}
+
+priv fn eval_mod(a: Dynamic, b: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            if y == 0i64 {
+                fail RhaiError.at_span(RhaiErrorKind.DivisionByZero, "modulo by zero", span)
+            }
+            let r: i64 = try { x.checked_rem(y)? } catch {
+                std.DivByZero {} => fail RhaiError.at_span(RhaiErrorKind.DivisionByZero, "modulo by zero", span),
+                std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer modulo overflow", span),
+            }
+            Dynamic.Int(r)
+        },
+        (.Float(x), .Float(y)) => Dynamic.Float(x % y),
+        (.Int(x), .Float(y)) => Dynamic.Float(x.to_f64() % y),
+        (.Float(x), .Int(y)) => Dynamic.Float(x % y.to_f64()),
+        (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot modulo ${x.type_name()} by ${y.type_name()}", span),
+    }
+}
+
+priv fn eval_pow(a: Dynamic, b: Dynamic, span: Span) -> Dynamic fails { RhaiError } {
+    match (a, b) {
+        (.Int(base), .Int(exp)) => {
+            if exp < 0i64 {
+                fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "negative integer exponent (${exp})", span)
+            }
+            let res: i64 = checked_int_pow(base, exp.to_u64(), span)?
+            Dynamic.Int(res)
+        },
+        (.Float(x), .Float(y)) => Dynamic.Float(std.f64.pow(x, y)),
+        (.Int(x), .Float(y)) => Dynamic.Float(std.f64.pow(x.to_f64(), y)),
+        (.Float(x), .Int(y)) => Dynamic.Float(std.f64.pow(x, y.to_f64())),
+        (x, y) => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot raise ${x.type_name()} to ${y.type_name()}", span),
+    }
+}
+
+pub fn checked_int_pow(base: i64, exp: u64, span: Span) -> i64 fails { RhaiError } {
+    let result: i64 = 1i64
+    let b: i64 = base
+    let e: u64 = exp
+    while e > 0u64 {
+        if (e & 1u64) != 0u64 {
+            result = try { result.checked_mul(b)? } catch {
+                std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer exponentiation overflow", span)
+            }
+        }
+        e = e >> 1u64
+        if e > 0u64 {
+            b = try { b.checked_mul(b)? } catch {
+                std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.ArithmeticError, "integer exponentiation overflow", span)
+            }
+        }
+    }
+    result
+}
+
+/// Rhai equality (`42 == 42.0`, `"x" == 'x'`, deep Array/Map equality, incompatible types -> `false`).
+pub fn rhai_eq(a: Dynamic, b: Dynamic) -> bool {
+    match (a, b) {
+        (.Unit, .Unit) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Int(x), .Float(y)) => x.to_f64() == y,
+        (.Float(x), .Int(y)) => x == y.to_f64(),
+        (.Char(x), .Char(y)) => x == y,
+        (.String(x), .String(y)) => x == y,
+        (.String(s), .Char(c)) => s == std.text.from_scalar(c),
+        (.Char(c), .String(s)) => std.text.from_scalar(c) == s,
+        (.Blob(x), .Blob(y)) => x == y,
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !rhai_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        (.Map(m1), .Map(m2)) => {
+            if m1.len() != m2.len() { return false }
+            let entries: Vec<(str, Dynamic)> = m1.entries()
+            for i in 0u64..entries.len() {
+                match m2.get(entries[i].0) {
+                    .None => return false,
+                    .Some(v2) => {
+                        if !rhai_eq(entries[i].1, v2) { return false }
+                    },
+                }
+            }
+            true
+        },
+        (.Range(s1, e1, i1), .Range(s2, e2, i2)) => s1 == s2 && e1 == e2 && i1 == i2,
+        (.FnPtr(x), .FnPtr(y)) => x == y,
+        (.Closure(x), .Closure(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Rhai ordering comparison (`mode`: `0` = `<`, `1` = `<=`, `2` = `>`, `3` = `>=`).
+/// Incompatible types and NaN return `false`, matching `rhaiscript/rhai`.
+priv fn rhai_ord_cmp(a: Dynamic, b: Dynamic, mode: u8) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => cmp_i64_mode(x, y, mode),
+        (.Float(x), .Float(y)) => cmp_f64_mode(x, y, mode),
+        (.Int(x), .Float(y)) => cmp_f64_mode(x.to_f64(), y, mode),
+        (.Float(x), .Int(y)) => cmp_f64_mode(x, y.to_f64(), mode),
+        (.Bool(x), .Bool(y)) => cmp_i64_mode(if x { 1i64 } else { 0i64 }, if y { 1i64 } else { 0i64 }, mode),
+        (.Char(x), .Char(y)) => cmp_i64_mode(x.to_i64(), y.to_i64(), mode),
+        (.String(x), .String(y)) => cmp_str_mode(x, y, mode),
+        (.String(s), .Char(c)) => cmp_str_mode(s, std.text.from_scalar(c), mode),
+        (.Char(c), .String(s)) => cmp_str_mode(std.text.from_scalar(c), s, mode),
+        _ => false,
+    }
+}
+
+priv fn cmp_i64_mode(x: i64, y: i64, mode: u8) -> bool {
+    if mode == 0u8 { x < y }
+    else if mode == 1u8 { x <= y }
+    else if mode == 2u8 { x > y }
+    else { x >= y }
+}
+
+priv fn cmp_f64_mode(x: f64, y: f64, mode: u8) -> bool {
+    if x.is_nan() || y.is_nan() { return false }
+    if mode == 0u8 { x < y }
+    else if mode == 1u8 { x <= y }
+    else if mode == 2u8 { x > y }
+    else { x >= y }
+}
+
+priv fn cmp_str_mode(x: str, y: str, mode: u8) -> bool {
+    if mode == 0u8 { x < y }
+    else if mode == 1u8 { x <= y }
+    else if mode == 2u8 { x > y }
+    else { x >= y }
+}
+
+/// Evaluates Rhai `needle in haystack`.
+priv fn eval_in(needle: Dynamic, haystack: Dynamic, span: Span) -> bool fails { RhaiError } {
+    match haystack {
+        .String(s) => match needle {
+            .String(sub) => s.contains(sub),
+            .Char(c) => s.contains(std.text.from_scalar(c)),
+            _ => false,
+        },
+        .Array(xs) => {
+            for i in 0u64..xs.len() {
+                if rhai_eq(xs[i], needle) { return true }
+            }
+            false
+        },
+        .Map(m) => match needle {
+            .String(k) => m.contains(k),
+            .Char(c) => m.contains(std.text.from_scalar(c)),
+            _ => false,
+        },
+        .Range(s, e, incl) => match needle {
+            .Int(n) => if incl { n >= s && n <= e } else { n >= s && n < e },
+            _ => false,
+        },
+        .Blob(bs) => match needle {
+            .Int(n) => {
+                if n < 0i64 || n > 255i64 { return false }
+                let target: u8 = n.to_u8()
+                for i in 0u64..bs.len() {
+                    if bs[i] == target { return true }
+                }
+                false
+            },
+            _ => false,
+        },
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot check 'in' on ${other.type_name()}", span),
+    }
+}
+
+/// Evaluates `target[index]` (including negative indices, ranges, and optional `?[`).
+priv fn eval_index_get(target: Dynamic, index: Dynamic, optional: bool, span: Span) -> Dynamic fails { RhaiError } {
+    match target {
+        .Array(xs) => match index {
+            .Int(idx) => match resolve_rhai_index(xs.len(), idx) {
+                .Some(i) => xs[i].clone(),
+                .None => {
+                    if optional { Dynamic.Unit }
+                    else { fail RhaiError.at_span(RhaiErrorKind.IndexOutOfBounds, "array index ${idx} out of bounds (len ${xs.len()})", span) }
+                },
+            },
+            .Range(s, e, incl) => {
+                let (lo, hi): (u64, u64) = resolve_slice_bounds(xs.len(), .Some(s), .Some(e), incl)
+                let out: Vec<Dynamic> = Vec.with_capacity(hi - lo)
+                for i in lo..hi { out.push(xs[i].clone()) }
+                Dynamic.Array(move out)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "array index must be integer or range, found ${other.type_name()}", span),
+        },
+        .Map(m) => match index {
+            .String(k) => match m.get(k) {
+                .Some(v) => v,
+                .None => Dynamic.Unit,
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "map index must be string, found ${other.type_name()}", span),
+        },
+        .String(s) => match index {
+            .Int(idx) => {
+                let chars: Vec<u32> = str_to_scalars(s)
+                match resolve_rhai_index(chars.len(), idx) {
+                    .Some(i) => Dynamic.Char(chars[i]),
+                    .None => {
+                        if optional { Dynamic.Unit }
+                        else { fail RhaiError.at_span(RhaiErrorKind.IndexOutOfBounds, "string index ${idx} out of bounds (len ${chars.len()})", span) }
+                    },
+                }
+            },
+            .Range(st, en, incl) => Dynamic.String(slice_string_chars(s, .Some(st), .Some(en), incl)),
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "string index must be integer or range, found ${other.type_name()}", span),
+        },
+        .Blob(bs) => match index {
+            .Int(idx) => match resolve_rhai_index(bs.len(), idx) {
+                .Some(i) => Dynamic.Int(bs[i].to_i64()),
+                .None => {
+                    if optional { Dynamic.Unit }
+                    else { fail RhaiError.at_span(RhaiErrorKind.IndexOutOfBounds, "blob index ${idx} out of bounds (len ${bs.len()})", span) }
+                },
+            },
+            .Range(st, en, incl) => {
+                let (lo, hi): (u64, u64) = resolve_slice_bounds(bs.len(), .Some(st), .Some(en), incl)
+                let out: Vec<u8> = Vec.with_capacity(hi - lo)
+                for i in lo..hi { out.push(bs[i]) }
+                Dynamic.Blob(move out)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "blob index must be integer or range, found ${other.type_name()}", span),
+        },
+        .Int(n) => match index {
+            .Int(bit) => {
+                let idx: i64 = if bit < 0i64 { 64i64 + bit } else { bit }
+                if idx < 0i64 || idx >= 64i64 {
+                    fail RhaiError.at_span(RhaiErrorKind.IndexOutOfBounds, "bit index ${bit} out of bounds", span)
+                }
+                Dynamic.Bool(((n.to_u64() >> idx.to_u64()) & 1u64) != 0u64)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "bit index must be integer, found ${other.type_name()}", span),
+        },
+        other => {
+            if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot index into ${other.type_name()}", span) }
+        },
+    }
+}
+
+/// Evaluates `target.prop` (Map fields return `Unit` if missing, matching Rhai; built-in getters `.len`, `.is_empty`, `.start`, `.end`).
+priv fn eval_prop_get(target: Dynamic, name: str, optional: bool, span: Span) -> Dynamic fails { RhaiError } {
+    match target {
+        .Map(m) => match m.get(name) {
+            .Some(v) => v,
+            .None => Dynamic.Unit,
+        },
+        .String(s) => {
+            if name == "len" { Dynamic.Int(std.text.char_count(s).to_i64()) }
+            else if name == "bytes" { Dynamic.Int(s.len().to_i64()) }
+            else if name == "is_empty" { Dynamic.Bool(s.is_empty()) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on string", span) }
+        },
+        .Array(xs) => {
+            if name == "len" { Dynamic.Int(xs.len().to_i64()) }
+            else if name == "is_empty" { Dynamic.Bool(xs.is_empty()) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on array", span) }
+        },
+        .Blob(bs) => {
+            if name == "len" { Dynamic.Int(bs.len().to_i64()) }
+            else if name == "is_empty" { Dynamic.Bool(bs.is_empty()) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on blob", span) }
+        },
+        .Range(s, e, incl) => {
+            if name == "start" { Dynamic.Int(s) }
+            else if name == "end" { Dynamic.Int(e) }
+            else if name == "is_inclusive" { Dynamic.Bool(incl) }
+            else if name == "is_exclusive" { Dynamic.Bool(!incl) }
+            else if name == "is_empty" { Dynamic.Bool(if incl { s > e } else { s >= e }) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on range", span) }
+        },
+        .Float(f) => {
+            if name == "is_nan" { Dynamic.Bool(f.is_nan()) }
+            else if name == "is_finite" { Dynamic.Bool(f.is_finite()) }
+            else if name == "is_infinite" { Dynamic.Bool(f.is_infinite()) }
+            else if name == "is_zero" { Dynamic.Bool(f == 0.0) }
+            else if name == "int" { Dynamic.Float(std.f64.trunc(f)) }
+            else if name == "fraction" { Dynamic.Float(std.f64.fract(f)) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on f64", span) }
+        },
+        .Int(n) => {
+            if name == "is_odd" { Dynamic.Bool((n & 1i64) != 0i64) }
+            else if name == "is_even" { Dynamic.Bool((n & 1i64) == 0i64) }
+            else if name == "is_zero" { Dynamic.Bool(n == 0i64) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on i64", span) }
+        },
+        .FnPtr(fn_name) => {
+            if name == "name" { Dynamic.String(fn_name.clone()) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on Fn", span) }
+        },
+        .Closure(c) => {
+            if name == "name" { Dynamic.String(if c.fn_name.is_empty() { "anonymous" } else { c.fn_name.clone() }) }
+            else if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on Fn", span) }
+        },
+        other => {
+            if optional { Dynamic.Unit }
+            else { fail RhaiError.at_span(RhaiErrorKind.PropertyNotFound, "property '${name}' not found on ${other.type_name()}", span) }
+        },
+    }
+}
+
+// --- Control-flow evaluation ---
+
+priv fn eval_block(mut rt: EvalRuntime, ast_id: u64, stmts: Vec<u64>) -> EvalFlow fails { RhaiError } {
+    let saved_env: u64 = rt.env.len()
+    let last: Dynamic = Dynamic.Unit
+    for i in 0u64..stmts.len() {
+        let f: EvalFlow = eval_stmt(mut rt, ast_id, stmts[i])?
+        match f {
+            .Val(v) => { last = move v },
+            other => {
+                rt.env.truncate(saved_env)
+                return other
+            },
+        }
+    }
+    rt.env.truncate(saved_env)
+    EvalFlow.Val(move last)
+}
+
+priv fn eval_if(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    cond_id: u64,
+    then_id: u64,
+    else_opt: Option<u64>,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    let cf: EvalFlow = eval_expr(mut rt, ast_id, cond_id)?
+    let cv: Dynamic = match cf { .Val(v) => v, other => return other }
+    let b: bool = match cv {
+        .Bool(flag) => flag,
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "'if' condition must be bool, found ${other.type_name()}", span),
+    }
+    if b {
+        eval_expr(mut rt, ast_id, then_id)?
+    } else {
+        match else_opt {
+            .Some(eid) => eval_expr(mut rt, ast_id, eid)?,
+            .None => EvalFlow.Val(Dynamic.Unit),
+        }
+    }
+}
+
+priv fn eval_switch(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    target_id: u64,
+    arms: Vec<SwitchArm>,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    let tf: EvalFlow = eval_expr(mut rt, ast_id, target_id)?
+    let tv: Dynamic = match tf { .Val(v) => v, other => return other }
+
+    for i in 0u64..arms.len() {
+        rt.tick(arms[i].span)?
+        let matched: bool = for j in 0u64..arms[i].patterns.len() {
+            match arms[i].patterns[j] {
+                .Wildcard => break true,
+                .Expr(pid) => {
+                    let pf: EvalFlow = eval_expr(mut rt, ast_id, pid)?
+                    let pv: Dynamic = match pf { .Val(v) => v, other => return other }
+                    if switch_pat_matches(tv, pv) {
+                        break true
+                    }
+                },
+            }
+        } else { false }
+        if !matched {
+            continue
+        }
+        let guard_ok: bool = match arms[i].guard {
+            .None => true,
+            .Some(gid) => {
+                let gf: EvalFlow = eval_expr(mut rt, ast_id, gid)?
+                let gv: Dynamic = match gf { .Val(v) => v, other => return other }
+                match gv {
+                    .Bool(flag) => flag,
+                    other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "switch guard must be bool, found ${other.type_name()}", span),
+                }
+            },
+        }
+        if guard_ok {
+            return eval_expr(mut rt, ast_id, arms[i].body)?
+        }
+    }
+    EvalFlow.Val(Dynamic.Unit)
+}
+
+/// Checks if a `switch` target matches pattern `pat` (exact equality OR integer inside range pattern).
+priv fn switch_pat_matches(target: Dynamic, pat: Dynamic) -> bool {
+    if rhai_eq(target, pat) {
+        return true
+    }
+    match (target, pat) {
+        (.Int(n), .Range(s, e, incl)) => if incl { n >= s && n <= e } else { n >= s && n < e },
+        _ => false,
+    }
+}
+
+priv fn eval_while(mut rt: EvalRuntime, ast_id: u64, cond_id: u64, body_id: u64, span: Span) -> EvalFlow fails { RhaiError } {
+    while true {
+        rt.tick(span)?
+        let cf: EvalFlow = eval_expr(mut rt, ast_id, cond_id)?
+        let cv: Dynamic = match cf { .Val(v) => v, other => return other }
+        let b: bool = match cv {
+            .Bool(flag) => flag,
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "'while' condition must be bool, found ${other.type_name()}", span),
+        }
+        if !b {
+            return EvalFlow.Val(Dynamic.Unit)
+        }
+        let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+        match bf {
+            .Val(_) | .Continue => {},
+            .Break(v) => return EvalFlow.Val(move v),
+            .Return(v) => return EvalFlow.Return(move v),
+            .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+        }
+    }
+    EvalFlow.Val(Dynamic.Unit)
+}
+
+priv fn eval_do_while(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    body_id: u64,
+    cond_id: u64,
+    is_until: bool,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    while true {
+        rt.tick(span)?
+        let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+        match bf {
+            .Val(_) | .Continue => {},
+            .Break(v) => return EvalFlow.Val(move v),
+            .Return(v) => return EvalFlow.Return(move v),
+            .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+        }
+        let cf: EvalFlow = eval_expr(mut rt, ast_id, cond_id)?
+        let cv: Dynamic = match cf { .Val(v) => v, other => return other }
+        let b: bool = match cv {
+            .Bool(flag) => flag,
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "'do' loop condition must be bool, found ${other.type_name()}", span),
+        }
+        let keep_going: bool = if is_until { !b } else { b }
+        if !keep_going {
+            return EvalFlow.Val(Dynamic.Unit)
+        }
+    }
+    EvalFlow.Val(Dynamic.Unit)
+}
+
+priv fn eval_loop(mut rt: EvalRuntime, ast_id: u64, body_id: u64, span: Span) -> EvalFlow fails { RhaiError } {
+    while true {
+        rt.tick(span)?
+        let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+        match bf {
+            .Val(_) | .Continue => {},
+            .Break(v) => return EvalFlow.Val(move v),
+            .Return(v) => return EvalFlow.Return(move v),
+            .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+        }
+    }
+    EvalFlow.Val(Dynamic.Unit)
+}
+
+priv fn eval_for(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    item_name: str,
+    index_name: Option<str>,
+    iter_id: u64,
+    body_id: u64,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    let itf: EvalFlow = eval_expr(mut rt, ast_id, iter_id)?
+    let itv: Dynamic = match itf { .Val(v) => v, other => return other }
+
+    match itv {
+        .Range(start, end, inclusive) => {
+            let cur: i64 = start
+            let idx: i64 = 0i64
+            while true {
+                let done: bool = if inclusive { cur > end } else { cur >= end }
+                if done { break }
+                rt.tick(span)?
+                let saved: u64 = rt.env.len()
+                rt.push_var(item_name, Dynamic.Int(cur), false)
+                if index_name is .Some(iname) {
+                    rt.push_var(iname, Dynamic.Int(idx), false)
+                }
+                let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+                rt.env.truncate(saved)
+                match bf {
+                    .Val(_) | .Continue => {},
+                    .Break(v) => return EvalFlow.Val(move v),
+                    .Return(v) => return EvalFlow.Return(move v),
+                    .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+                }
+                if cur == std.i64.MAX { break }
+                cur += 1i64
+                idx += 1i64
+            }
+            EvalFlow.Val(Dynamic.Unit)
+        },
+        .Array(xs) => {
+            for i in 0u64..xs.len() {
+                rt.tick(span)?
+                let saved: u64 = rt.env.len()
+                rt.push_var(item_name, xs[i].clone(), false)
+                if index_name is .Some(iname) {
+                    rt.push_var(iname, Dynamic.Int(i.to_i64()), false)
+                }
+                let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+                rt.env.truncate(saved)
+                match bf {
+                    .Val(_) | .Continue => {},
+                    .Break(v) => return EvalFlow.Val(move v),
+                    .Return(v) => return EvalFlow.Return(move v),
+                    .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+                }
+            }
+            EvalFlow.Val(Dynamic.Unit)
+        },
+        .String(s) => {
+            let chars: Vec<u32> = str_to_scalars(s)
+            for i in 0u64..chars.len() {
+                rt.tick(span)?
+                let saved: u64 = rt.env.len()
+                rt.push_var(item_name, Dynamic.Char(chars[i]), false)
+                if index_name is .Some(iname) {
+                    rt.push_var(iname, Dynamic.Int(i.to_i64()), false)
+                }
+                let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+                rt.env.truncate(saved)
+                match bf {
+                    .Val(_) | .Continue => {},
+                    .Break(v) => return EvalFlow.Val(move v),
+                    .Return(v) => return EvalFlow.Return(move v),
+                    .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+                }
+            }
+            EvalFlow.Val(Dynamic.Unit)
+        },
+        .Map(m) => {
+            let ks: Vec<str> = m.keys()
+            for i in 0u64..ks.len() {
+                rt.tick(span)?
+                let saved: u64 = rt.env.len()
+                rt.push_var(item_name, Dynamic.String(ks[i].clone()), false)
+                if index_name is .Some(iname) {
+                    rt.push_var(iname, Dynamic.Int(i.to_i64()), false)
+                }
+                let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+                rt.env.truncate(saved)
+                match bf {
+                    .Val(_) | .Continue => {},
+                    .Break(v) => return EvalFlow.Val(move v),
+                    .Return(v) => return EvalFlow.Return(move v),
+                    .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+                }
+            }
+            EvalFlow.Val(Dynamic.Unit)
+        },
+        .Blob(bs) => {
+            for i in 0u64..bs.len() {
+                rt.tick(span)?
+                let saved: u64 = rt.env.len()
+                rt.push_var(item_name, Dynamic.Int(bs[i].to_i64()), false)
+                if index_name is .Some(iname) {
+                    rt.push_var(iname, Dynamic.Int(i.to_i64()), false)
+                }
+                let bf: EvalFlow = eval_expr(mut rt, ast_id, body_id)?
+                rt.env.truncate(saved)
+                match bf {
+                    .Val(_) | .Continue => {},
+                    .Break(v) => return EvalFlow.Val(move v),
+                    .Return(v) => return EvalFlow.Return(move v),
+                    .Thrown(v, sp) => return EvalFlow.Thrown(move v, sp),
+                }
+            }
+            EvalFlow.Val(Dynamic.Unit)
+        },
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot iterate over ${other.type_name()}", span),
+    }
+}
+
+/// Evaluates `try { ... } catch [(err)] { ... }`.
+/// Sandbox limit errors (`TooManyOperations`, `TooManyCalls`, `DataTooLarge`, `MaxDepthExceeded`)
+/// are NEVER catchable to preserve anti-DoS guarantees.
+priv fn eval_try_catch(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    try_body: u64,
+    err_var: Option<str>,
+    catch_body: u64,
+    _span: Span,
+) -> EvalFlow fails { RhaiError } {
+    let saved_env: u64 = rt.env.len()
+    let saved_err: Option<RhaiError> = rt.current_err.clone()
+    let saved_thrown: Option<(Dynamic, Span)> = rt.current_thrown.clone()
+
+    let res: Result<EvalFlow, RhaiError> = try eval_expr(mut rt, ast_id, try_body)
+    match res {
+        .Ok(flow) => match flow {
+            .Thrown(val, tsp) => {
+                rt.env.truncate(saved_env)
+                rt.current_err = .None
+                rt.current_thrown = .Some((val.clone(), tsp))
+                if err_var is .Some(ename) {
+                    rt.push_var(ename, move val, false)
+                }
+                let cf: Result<EvalFlow, RhaiError> = try eval_expr(mut rt, ast_id, catch_body)
+                rt.env.truncate(saved_env)
+                rt.current_err = move saved_err
+                rt.current_thrown = move saved_thrown
+                match cf {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            },
+            other => other,
+        },
+        .Err(err) => {
+            if err.is_sandbox_limit() {
+                fail err
+            }
+            rt.env.truncate(saved_env)
+            let err_msg: str = err.message.clone()
+            rt.current_err = .Some(move err)
+            rt.current_thrown = .None
+            if err_var is .Some(ename) {
+                rt.push_var(ename, Dynamic.String(move err_msg), false)
+            }
+            let cf: Result<EvalFlow, RhaiError> = try eval_expr(mut rt, ast_id, catch_body)
+            rt.env.truncate(saved_env)
+            rt.current_err = move saved_err
+            rt.current_thrown = move saved_thrown
+            match cf {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+// --- Closure free-variable capture ---
+
+priv fn capture_closure_vars(mut rt: EvalRuntime, ast_id: u64, body_id: u64, params: Vec<str>) -> Vec<CaptureEntry> {
+    let referenced: Vec<str> = Vec.new()
+    collect_referenced_vars(rt.ast_store[ast_id], body_id, mut referenced)
+
+    let captures: Vec<CaptureEntry> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    let base: u64 = rt.frame_base()
+    let i: u64 = rt.env.len()
+    while i > base {
+        i -= 1u64
+        let vname: str = rt.env[i].name.clone()
+        if str_vec_contains(params, vname) || str_vec_contains(seen, vname) {
+            continue
+        }
+        if str_vec_contains(referenced, vname) {
+            let is_const: bool = rt.env[i].is_const
+            let cid: u64 = rt.promote_binding_to_cell(i)
+            let snap: Dynamic = rt.shared_cells[cid].clone()
+            captures.push(CaptureEntry {
+                name: vname.clone(),
+                cell_id: .Some(cid),
+                value: move snap,
+                is_const,
+            })
+            seen.push(move vname)
+        }
+    }
+    captures
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn collect_referenced_vars(ast: Ast, expr_id: u64, mut out: Vec<str>) {
+    match ast.exprs[expr_id] {
+        .Var(name) => {
+            if !str_vec_contains(out, name) { out.push(name.clone()) }
+        },
+        .Lit(_) | .This | .Continue => {},
+        .InterpString(ps) => {
+            for i in 0u64..ps.len() { collect_referenced_vars(ast, ps[i], mut out) }
+        },
+        .Array(xs) => {
+            for i in 0u64..xs.len() { collect_referenced_vars(ast, xs[i], mut out) }
+        },
+        .Map(es) => {
+            for i in 0u64..es.len() { collect_referenced_vars(ast, es[i].1, mut out) }
+        },
+        .Unary { expr, .. } => collect_referenced_vars(ast, expr, mut out),
+        .Binary { left, right, .. } => {
+            collect_referenced_vars(ast, left, mut out)
+            collect_referenced_vars(ast, right, mut out)
+        },
+        .Index { target, index, .. } => {
+            collect_referenced_vars(ast, target, mut out)
+            collect_referenced_vars(ast, index, mut out)
+        },
+        .Slice { target, start, end, .. } => {
+            collect_referenced_vars(ast, target, mut out)
+            if start is .Some(s) { collect_referenced_vars(ast, s, mut out) }
+            if end is .Some(e) { collect_referenced_vars(ast, e, mut out) }
+        },
+        .Prop { target, .. } => collect_referenced_vars(ast, target, mut out),
+        .Call { args, .. } => {
+            for i in 0u64..args.len() { collect_referenced_vars(ast, args[i], mut out) }
+        },
+        .MethodCall { target, args, .. } => {
+            collect_referenced_vars(ast, target, mut out)
+            for i in 0u64..args.len() { collect_referenced_vars(ast, args[i], mut out) }
+        },
+        .Closure { body, .. } => collect_referenced_vars(ast, body, mut out),
+        .Block(ss) => {
+            for i in 0u64..ss.len() { collect_stmt_vars(ast, ss[i], mut out) }
+        },
+        .If { cond, then_branch, else_branch } => {
+            collect_referenced_vars(ast, cond, mut out)
+            collect_referenced_vars(ast, then_branch, mut out)
+            if else_branch is .Some(e) { collect_referenced_vars(ast, e, mut out) }
+        },
+        .Switch { target, arms } => {
+            collect_referenced_vars(ast, target, mut out)
+            for i in 0u64..arms.len() {
+                for j in 0u64..arms[i].patterns.len() {
+                    if arms[i].patterns[j] is .Expr(pid) {
+                        collect_referenced_vars(ast, pid, mut out)
+                    }
+                }
+                if arms[i].guard is .Some(g) { collect_referenced_vars(ast, g, mut out) }
+                collect_referenced_vars(ast, arms[i].body, mut out)
+            }
+        },
+        .While { cond, body } => {
+            collect_referenced_vars(ast, cond, mut out)
+            collect_referenced_vars(ast, body, mut out)
+        },
+        .DoWhile { body, cond, .. } => {
+            collect_referenced_vars(ast, body, mut out)
+            collect_referenced_vars(ast, cond, mut out)
+        },
+        .Loop { body } => collect_referenced_vars(ast, body, mut out),
+        .For { iter, body, .. } => {
+            collect_referenced_vars(ast, iter, mut out)
+            collect_referenced_vars(ast, body, mut out)
+        },
+        .TryCatch { try_body, catch_body, .. } => {
+            collect_referenced_vars(ast, try_body, mut out)
+            collect_referenced_vars(ast, catch_body, mut out)
+        },
+        .Break(v) | .Return(v) | .Throw(v) => {
+            if v is .Some(id) { collect_referenced_vars(ast, id, mut out) }
+        },
+    }
+}
+
+priv fn collect_stmt_vars(ast: Ast, stmt_id: u64, mut out: Vec<str>) {
+    match ast.stmts[stmt_id] {
+        .Let { init, .. } => {
+            if init is .Some(id) { collect_referenced_vars(ast, id, mut out) }
+        },
+        .Assign { target, value, .. } => {
+            collect_referenced_vars(ast, target, mut out)
+            collect_referenced_vars(ast, value, mut out)
+        },
+        .Expr { expr, .. } => collect_referenced_vars(ast, expr, mut out),
+    }
+}
+
+// --- Function & Method Calls (UFCS, Script Fns, Closures, Host Native Fns, Stdlib) ---
+
+priv fn eval_args(mut rt: EvalRuntime, ast_id: u64, arg_ids: Vec<u64>) -> Result<Vec<Dynamic>, EvalFlow> fails { RhaiError } {
+    let vals: Vec<Dynamic> = Vec.with_capacity(arg_ids.len())
+    for i in 0u64..arg_ids.len() {
+        let f: EvalFlow = eval_expr(mut rt, ast_id, arg_ids[i])?
+        match f {
+            .Val(v) => vals.push(move v),
+            other => return .Err(other),
+        }
+    }
+    .Ok(move vals)
+}
+
+/// Evaluates a free-standing call `name(arg1, arg2, ...)`.
+priv fn eval_free_call(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    name: str,
+    arg_ids: Vec<u64>,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    // Special form: `is_shared(var_name)` checks whether a variable is captured in a shared cell
+    if name == "is_shared" && arg_ids.len() == 1u64 {
+        match rt.ast_store[ast_id].exprs[arg_ids[0]] {
+            .Var(vname) => return EvalFlow.Val(Dynamic.Bool(rt.is_var_shared(vname))),
+            _ => {},
+        }
+    }
+
+    let arg_res: Result<Vec<Dynamic>, EvalFlow> = eval_args(mut rt, ast_id, arg_ids)?
+    let args: Vec<Dynamic> = match arg_res {
+        .Ok(xs) => xs,
+        .Err(flow) => return flow,
+    }
+
+    // Special built-in `call(fn_val, args...)`
+    if name == "call" && !args.is_empty() {
+        let fn_val: Dynamic = args[0].clone()
+        let rest: Vec<Dynamic> = Vec.with_capacity(args.len() - 1u64)
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        return eval_call_fn_value(mut rt, ast_id, fn_val, .None, rest, span)?
+    }
+
+    // Special built-in `eval(script_str)` executing in current scope
+    if name == "eval" && args.len() == 1u64 {
+        match args[0] {
+            .String(code) => {
+                if rt.limits.max_call_levels > 0u64 && rt.call_level + 1u64 > rt.limits.max_call_levels {
+                    fail RhaiError.at_span(RhaiErrorKind.TooManyCalls, "exceeded max_call_levels (${rt.limits.max_call_levels})", span)
+                }
+                let sub_ast: Ast = parse_script(code, rt.limits.to_parse_config(false))?
+                let sub_id: u64 = rt.register_ast(sub_ast)
+                rt.call_level += 1u64
+                let stmts: Vec<u64> = rt.ast_store[sub_id].root_stmts.clone()
+                let last: Dynamic = Dynamic.Unit
+                for i in 0u64..stmts.len() {
+                    let sf: EvalFlow = eval_stmt(mut rt, sub_id, stmts[i])?
+                    match sf {
+                        .Val(v) => { last = move v },
+                        other => {
+                            rt.call_level -= 1u64
+                            return other
+                        },
+                    }
+                }
+                rt.call_level -= 1u64
+                return EvalFlow.Val(move last)
+            },
+            other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "eval() expects string, found ${other.type_name()}", span),
+        }
+    }
+
+    // Special mutating UFCS free-call pattern: `push(y, 4)`, `pad(y, 5, 42)`, `retain(y, ...)`, `crop(y, ...)`, `set(y, ...)`
+    if !args.is_empty() && is_assignable(rt.ast_store[ast_id], arg_ids[0]) {
+        // Check script-defined fn first; only fall through to mutating stdlib if no script fn matches
+        if find_script_fn(rt.ast_store[ast_id], name, args.len()) is .None
+            && find_native_fn(rt.native_fns, name, args.len()) is .None
+        {
+            let recv: Dynamic = args[0].clone()
+            let rest: Vec<Dynamic> = Vec.with_capacity(args.len() - 1u64)
+            for i in 1u64..args.len() { rest.push(args[i].clone()) }
+            let (outcome, updated_recv): (StdlibOutcome, Dynamic) =
+                dispatch_stdlib_method(mut rt, ast_id, move recv, name, rest, span)?
+            match outcome {
+                .Found(res_val, mutated) => {
+                    if mutated {
+                        check_lvalue_mutable(rt, ast_id, arg_ids[0], span)?
+                        assign_lvalue(mut rt, ast_id, arg_ids[0], move updated_recv, span)?
+                    }
+                    return EvalFlow.Val(move res_val)
+                },
+                .ThrownFlow(tv, tsp) => return EvalFlow.Thrown(move tv, tsp),
+                .NotFound => {},
+            }
+        }
+    }
+
+    eval_dispatch_by_name(mut rt, ast_id, name, args, span)?
+}
+
+/// Evaluates `target.name(args...)` or `target?.name(args...)` with UFCS and `this` writeback.
+priv fn eval_method_call(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    target_id: u64,
+    name: str,
+    arg_ids: Vec<u64>,
+    optional: bool,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    // Special `x.is_shared()` on variable target
+    if name == "is_shared" && arg_ids.is_empty() {
+        match rt.ast_store[ast_id].exprs[target_id] {
+            .Var(vname) => return EvalFlow.Val(Dynamic.Bool(rt.is_var_shared(vname))),
+            _ => {},
+        }
+    }
+
+    let tf: EvalFlow = eval_expr(mut rt, ast_id, target_id)?
+    let recv: Dynamic = match tf { .Val(v) => v, other => return other }
+    if optional && recv.is_unit() {
+        return EvalFlow.Val(Dynamic.Unit)
+    }
+
+    let arg_res: Result<Vec<Dynamic>, EvalFlow> = eval_args(mut rt, ast_id, arg_ids)?
+    let args: Vec<Dynamic> = match arg_res {
+        .Ok(xs) => xs,
+        .Err(flow) => return flow,
+    }
+
+    let target_is_lval: bool = is_assignable(rt.ast_store[ast_id], target_id)
+
+    // 1. `.call(...)` on FnPtr / Closure OR `obj.call(fn_val, ...)` binding `this = obj`
+    if name == "call" {
+        if recv is .FnPtr(_) | .Closure(_) {
+            return eval_call_fn_value(mut rt, ast_id, move recv, .None, args, span)?
+        } else if !args.is_empty() && (args[0] is .FnPtr(_) | .Closure(_)) {
+            let fn_val: Dynamic = args[0].clone()
+            let rest: Vec<Dynamic> = Vec.with_capacity(args.len() - 1u64)
+            for i in 1u64..args.len() { rest.push(args[i].clone()) }
+            let (flow, new_this): (EvalFlow, Option<Dynamic>) =
+                eval_call_fn_value_with_this(mut rt, ast_id, move fn_val, .Some(move recv), rest, span)?
+            if target_is_lval {
+                if new_this is .Some(nt) {
+                    assign_lvalue(mut rt, ast_id, target_id, move nt, span)?
+                }
+            }
+            return flow
+        }
+    }
+
+    // 2. `.curry(...)` on FnPtr / Closure
+    if name == "curry" && (recv is .FnPtr(_) | .Closure(_)) {
+        return EvalFlow.Val(curry_fn_value(move recv, args))
+    }
+
+    // 3. Script-defined function as method with `this = recv`: `fn add(n) { this += n; }` -> `x.add(2)`
+    match find_script_fn(rt.ast_store[ast_id], name, args.len()) {
+        .Some(fidx) => {
+            let (flow, new_this): (EvalFlow, Option<Dynamic>) =
+                invoke_script_fn(mut rt, ast_id, fidx, .Some(move recv), args, span)?
+            if target_is_lval {
+                if new_this is .Some(nt) {
+                    if !is_var_const(rt, ast_id, target_id) {
+                        assign_lvalue(mut rt, ast_id, target_id, move nt, span)?
+                    }
+                }
+            }
+            return flow
+        },
+        .None => {},
+    }
+
+    // 4. Script-defined UFCS function taking `recv` as arg 0: `fn double(x) { x * 2 }` -> `a.double()`
+    match find_script_fn(rt.ast_store[ast_id], name, args.len() + 1u64) {
+        .Some(fidx) => {
+            let full_args: Vec<Dynamic> = Vec.with_capacity(args.len() + 1u64)
+            full_args.push(move recv)
+            for i in 0u64..args.len() { full_args.push(args[i].clone()) }
+            let (flow, _): (EvalFlow, Option<Dynamic>) =
+                invoke_script_fn(mut rt, ast_id, fidx, .None, full_args, span)?
+            return flow
+        },
+        .None => {},
+    }
+
+    // 5. Host-registered native function via UFCS (`recv` as arg 0)
+    match find_native_fn(rt.native_fns, name, args.len() + 1u64) {
+        .Some(nidx) => {
+            let full_args: Vec<Dynamic> = Vec.with_capacity(args.len() + 1u64)
+            full_args.push(move recv)
+            for i in 0u64..args.len() { full_args.push(args[i].clone()) }
+            return EvalFlow.Val(invoke_native_fn(mut rt, nidx, full_args, span)?)
+        },
+        .None => {},
+    }
+
+    // 6. Built-in Rhai stdlib method on `recv`
+    let (outcome, updated_recv): (StdlibOutcome, Dynamic) =
+        dispatch_stdlib_method(mut rt, ast_id, move recv, name, args, span)?
+    match outcome {
+        .Found(res_val, mutated) => {
+            if mutated && target_is_lval {
+                check_lvalue_mutable(rt, ast_id, target_id, span)?
+                assign_lvalue(mut rt, ast_id, target_id, move updated_recv, span)?
+            }
+            EvalFlow.Val(move res_val)
+        },
+        .ThrownFlow(tv, tsp) => EvalFlow.Thrown(move tv, tsp),
+        .NotFound => fail RhaiError.at_span(
+            RhaiErrorKind.FunctionNotFound,
+            "method '${name}' with ${args.len()} arg(s) not found for ${updated_recv.type_name()}",
+            span,
+        ),
+    }
+}
+
+priv fn is_var_const(rt: EvalRuntime, ast_id: u64, target_id: u64) -> bool {
+    match rt.ast_store[ast_id].exprs[target_id] {
+        .Var(name) => match rt.find_var_idx(name) {
+            .Some(idx) => rt.env[idx].is_const,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Curries additional leading arguments onto a `FnPtr` or `Closure`.
+priv fn curry_fn_value(move fn_val: Dynamic, extra: Vec<Dynamic>) -> Dynamic {
+    match move fn_val {
+        .FnPtr(name) => Dynamic.Closure(ClosureData {
+            fn_name: move name,
+            params: Vec.new(),
+            ast_id: 0u64,
+            body_id: 0u64,
+            captures: Vec.new(),
+            curried: extra.clone(),
+        }),
+        .Closure(c) => {
+            for i in 0u64..extra.len() {
+                c.curried.push(extra[i].clone())
+            }
+            Dynamic.Closure(move c)
+        },
+        other => other,
+    }
+}
+
+/// Dispatches a call by name across script functions, host native functions, and built-in stdlib.
+pub fn eval_dispatch_by_name(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    name: str,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    // 1. Script-defined function matching `(name, arity)`
+    match find_script_fn(rt.ast_store[ast_id], name, args.len()) {
+        .Some(fidx) => {
+            let (flow, _): (EvalFlow, Option<Dynamic>) =
+                invoke_script_fn(mut rt, ast_id, fidx, .None, args, span)?
+            return flow
+        },
+        .None => {},
+    }
+
+    // 2. Host-registered native function matching `(name, arity)` or variadic
+    match find_native_fn(rt.native_fns, name, args.len()) {
+        .Some(nidx) => return EvalFlow.Val(invoke_native_fn(mut rt, nidx, args, span)?),
+        .None => {},
+    }
+
+    // 3. Built-in free stdlib function
+    let std_res: Option<Dynamic> = dispatch_stdlib_fn(mut rt, ast_id, name, args, span)?
+    if std_res is .Some(v) {
+        return EvalFlow.Val(move v)
+    }
+
+    // 4. UFCS fallback to stdlib method with arg[0] as receiver (e.g. `len(s)`, `pop("hi")`, `some(a, f)`)
+    if !args.is_empty() {
+        let recv: Dynamic = args[0].clone()
+        let rest: Vec<Dynamic> = Vec.with_capacity(args.len() - 1u64)
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        let (outcome, _): (StdlibOutcome, Dynamic) =
+            dispatch_stdlib_method(mut rt, ast_id, move recv, name, rest, span)?
+        match outcome {
+            .Found(v, _) => return EvalFlow.Val(move v),
+            .ThrownFlow(tv, tsp) => return EvalFlow.Thrown(move tv, tsp),
+            .NotFound => {},
+        }
+    }
+
+    fail RhaiError.at_span(RhaiErrorKind.FunctionNotFound, "function '${name}' with ${args.len()} arg(s) not found", span)
+}
+
+pub fn find_script_fn(ast: Ast, name: str, arity: u64) -> Option<u64> {
+    for i in 0u64..ast.functions.len() {
+        if ast.functions[i].name == name && ast.functions[i].params.len() == arity {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_native_fn(fns: Vec<NativeFnEntry>, name: str, arity: u64) -> Option<u64> {
+    // Exact arity match first
+    for i in 0u64..fns.len() {
+        if fns[i].name == name && fns[i].arity == arity {
+            return .Some(i)
+        }
+    }
+    // Variadic match (`arity == std.u64.MAX`)
+    for i in 0u64..fns.len() {
+        if fns[i].name == name && fns[i].arity == std.u64.MAX {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn invoke_native_fn(mut rt: EvalRuntime, nidx: u64, args: Vec<Dynamic>, span: Span) -> Dynamic fails { RhaiError } {
+    rt.tick(span)?
+    if rt.limits.max_call_levels > 0u64 && rt.call_level + 1u64 > rt.limits.max_call_levels {
+        fail RhaiError.at_span(RhaiErrorKind.TooManyCalls, "exceeded max_call_levels (${rt.limits.max_call_levels})", span)
+    }
+    rt.call_level += 1u64
+    let handler: fn([Dynamic]) -> Result<Dynamic, EvalError> = rt.native_fns[nidx].handler
+    let res: Result<Dynamic, EvalError> = handler(args.view_of())
+    rt.call_level -= 1u64
+    match res {
+        .Ok(v) => {
+            rt.check_data_size(v, span)?
+            v.clone()
+        },
+        .Err(e) => fail e.to_rhai_error(span.line, span.col, span.byte_offset),
+    }
+}
+
+/// Invokes a script-defined `FnDef` by index in `rt.ast_store[ast_id].functions`.
+pub fn invoke_script_fn(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    fidx: u64,
+    move this_val: Option<Dynamic>,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (EvalFlow, Option<Dynamic>) fails { RhaiError } {
+    rt.tick(span)?
+    if rt.limits.max_call_levels > 0u64 && rt.call_level + 1u64 > rt.limits.max_call_levels {
+        fail RhaiError.at_span(
+            RhaiErrorKind.TooManyCalls,
+            "exceeded max_call_levels (${rt.limits.max_call_levels})",
+            span,
+        )
+    }
+    let fdef: FnDef = rt.ast_store[ast_id].functions[fidx].clone()
+    let saved_env: u64 = rt.env.len()
+    rt.call_level += 1u64
+    rt.frame_bases.push(saved_env)
+    rt.this_stack.push(move this_val)
+
+    for i in 0u64..fdef.params.len() {
+        let av: Dynamic = if i < args.len() { args[i].clone() } else { Dynamic.Unit }
+        rt.push_var(fdef.params[i], move av, false)
+    }
+
+    let res: Result<EvalFlow, RhaiError> = try eval_expr(mut rt, ast_id, fdef.body)
+    let out_this: Option<Dynamic> = rt.this_stack.pop() catch { NotFound {} => .None }
+    let _ = rt.frame_bases.pop() catch { NotFound {} => 0u64 }
+    rt.env.truncate(saved_env)
+    rt.call_level -= 1u64
+
+    match res {
+        .Ok(flow) => match flow {
+            .Return(v) => (EvalFlow.Val(move v), move out_this),
+            .Val(v) => (EvalFlow.Val(move v), move out_this),
+            .Thrown(v, sp) => (EvalFlow.Thrown(move v, sp), move out_this),
+            .Break(_) | .Continue => fail RhaiError.at_span(RhaiErrorKind.LoopBreakOutsideLoop, "break/continue escaped function", span),
+        },
+        .Err(e) => fail e,
+    }
+}
+
+/// Calls a `Dynamic.FnPtr` or `Dynamic.Closure` value (used by `.call()`, `call()`, and array HOFs).
+pub fn eval_call_fn_value(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    move fn_val: Dynamic,
+    move this_val: Option<Dynamic>,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    let (flow, _): (EvalFlow, Option<Dynamic>) =
+        eval_call_fn_value_with_this(mut rt, ast_id, move fn_val, move this_val, args, span)?
+    flow
+}
+
+/// Calls a `Dynamic.FnPtr` or `Dynamic.Closure` value and also returns the possibly-mutated `this`.
+pub fn eval_call_fn_value_with_this(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    move fn_val: Dynamic,
+    move this_val: Option<Dynamic>,
+    args: Vec<Dynamic>,
+    span: Span,
+) -> (EvalFlow, Option<Dynamic>) fails { RhaiError } {
+    match move fn_val {
+        .FnPtr(name) => {
+            if this_val is .Some(tv) {
+                // Method-style call with bound `this`
+                match find_script_fn(rt.ast_store[ast_id], name, args.len()) {
+                    .Some(fidx) => return invoke_script_fn(mut rt, ast_id, fidx, .Some(tv.clone()), args, span)?,
+                    .None => {},
+                }
+                // Fallback: prepend `this` as first arg
+                let full_args: Vec<Dynamic> = Vec.with_capacity(args.len() + 1u64)
+                full_args.push(tv.clone())
+                for i in 0u64..args.len() { full_args.push(args[i].clone()) }
+                let flow: EvalFlow = eval_dispatch_by_name(mut rt, ast_id, name, full_args, span)?
+                (flow, .Some(tv.clone()))
+            } else {
+                let flow: EvalFlow = eval_dispatch_by_name(mut rt, ast_id, name, args, span)?
+                (flow, .None)
+            }
+        },
+        .Closure(c) => {
+            // Prepend curried args
+            let combined: Vec<Dynamic> = Vec.with_capacity(c.curried.len() + args.len())
+            for i in 0u64..c.curried.len() { combined.push(c.curried[i].clone()) }
+            for i in 0u64..args.len() { combined.push(args[i].clone()) }
+
+            if !c.fn_name.is_empty() {
+                return eval_call_fn_value_with_this(mut rt, ast_id, Dynamic.FnPtr(c.fn_name.clone()), move this_val, combined, span)?
+            }
+
+            // Anonymous closure invocation
+            rt.tick(span)?
+            if rt.limits.max_call_levels > 0u64 && rt.call_level + 1u64 > rt.limits.max_call_levels {
+                fail RhaiError.at_span(RhaiErrorKind.TooManyCalls, "exceeded max_call_levels (${rt.limits.max_call_levels})", span)
+            }
+            if c.ast_id >= rt.ast_store.len() {
+                fail RhaiError.at_span(RhaiErrorKind.FunctionNotFound, "closure AST is not registered in this Engine", span)
+            }
+            let saved_env: u64 = rt.env.len()
+            rt.call_level += 1u64
+            rt.frame_bases.push(saved_env)
+            rt.this_stack.push(move this_val)
+
+            // Push captured bindings (live shared cells when available)
+            for i in 0u64..c.captures.len() {
+                rt.env.push(VarBinding {
+                    name: c.captures[i].name.clone(),
+                    is_const: c.captures[i].is_const,
+                    cell_id: c.captures[i].cell_id,
+                    value: c.captures[i].value.clone(),
+                })
+            }
+            // Push closure parameters (shadowing captures if same name)
+            for i in 0u64..c.params.len() {
+                let av: Dynamic = if i < combined.len() { combined[i].clone() } else { Dynamic.Unit }
+                rt.push_var(c.params[i], move av, false)
+            }
+
+            let res: Result<EvalFlow, RhaiError> = try eval_expr(mut rt, c.ast_id, c.body_id)
+            let out_this: Option<Dynamic> = rt.this_stack.pop() catch { NotFound {} => .None }
+            let _ = rt.frame_bases.pop() catch { NotFound {} => 0u64 }
+            rt.env.truncate(saved_env)
+            rt.call_level -= 1u64
+
+            match res {
+                .Ok(flow) => match flow {
+                    .Return(v) => (EvalFlow.Val(move v), move out_this),
+                    .Val(v) => (EvalFlow.Val(move v), move out_this),
+                    .Thrown(v, sp) => (EvalFlow.Thrown(move v, sp), move out_this),
+                    .Break(_) | .Continue => fail RhaiError.at_span(RhaiErrorKind.LoopBreakOutsideLoop, "break/continue escaped closure", span),
+                },
+                .Err(e) => fail e,
+            }
+        },
+        other => fail RhaiError.at_span(RhaiErrorKind.TypeMismatch, "cannot call non-function value of type ${other.type_name()}", span),
+    }
+}
+
+/// Calls a Rhai callback (`FnPtr` or `Closure`) from an array higher-order function,
+/// automatically passing only as many arguments as the closure declares (or binding `this` for 0-param closures).
+pub fn eval_call_hof_callback(
+    mut rt: EvalRuntime,
+    ast_id: u64,
+    fn_val: Dynamic,
+    item: Dynamic,
+    extra_args: Vec<Dynamic>,
+    span: Span,
+) -> EvalFlow fails { RhaiError } {
+    match fn_val {
+        .Closure(c) if c.fn_name.is_empty() => {
+            let need: u64 = c.params.len()
+            let curried_len: u64 = c.curried.len()
+            let rem: u64 = if need > curried_len { need - curried_len } else { 0u64 }
+            if rem == 0u64 {
+                eval_call_fn_value(mut rt, ast_id, Dynamic.Closure(c.clone()), .Some(item.clone()), Vec.new(), span)?
+            } else {
+                let pass: Vec<Dynamic> = Vec.with_capacity(rem)
+                if rem <= extra_args.len() {
+                    for i in 0u64..rem { pass.push(extra_args[i].clone()) }
+                } else {
+                    for i in 0u64..extra_args.len() { pass.push(extra_args[i].clone()) }
+                }
+                eval_call_fn_value(mut rt, ast_id, Dynamic.Closure(c.clone()), .Some(item.clone()), pass, span)?
+            }
+        },
+        other => {
+            // Named FnPtr: try exact arg counts down from full `extra_args` to 1
+            let n: u64 = extra_args.len()
+            let k: u64 = n
+            while k > 1u64 {
+                let try_name: str = match other {
+                    .FnPtr(nm) => nm.clone(),
+                    .Closure(cl) => cl.fn_name.clone(),
+                    _ => "",
+                }
+                if !try_name.is_empty()
+                    && (find_script_fn(rt.ast_store[ast_id], try_name, k) is .Some(_)
+                        || find_native_fn(rt.native_fns, try_name, k) is .Some(_))
+                {
+                    let pass: Vec<Dynamic> = Vec.with_capacity(k)
+                    for i in 0u64..k { pass.push(extra_args[i].clone()) }
+                    return eval_call_fn_value(mut rt, ast_id, other.clone(), .Some(item.clone()), pass, span)?
+                }
+                k -= 1u64
+            }
+            let pass1: Vec<Dynamic> = Vec.with_capacity(if extra_args.is_empty() { 0u64 } else { 1u64 })
+            if !extra_args.is_empty() { pass1.push(extra_args[0].clone()) }
+            eval_call_fn_value(mut rt, ast_id, other.clone(), .Some(item.clone()), pass1, span)?
+        },
+    }
+}

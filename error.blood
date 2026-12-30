@@ -1,0 +1,114 @@
+/// Error types for the Rhai lexer, parser, sandboxed evaluator, and host native functions.
+namespace rhai
+
+/// Categorized error kinds covering lexing, parsing, runtime evaluation, and sandbox limits.
+@derive(Copy, Eq, Show)
+pub enum RhaiErrorKind {
+    LexError,
+    UnterminatedString,
+    UnterminatedComment,
+    InvalidNumber,
+    InvalidEscape,
+    ParseError,
+    UnexpectedToken,
+    UnexpectedEof,
+    MaxDepthExceeded,
+    LoopBreakOutsideLoop,
+    WrongSwitchDefault,
+    WrongSwitchCondition,
+    VariableNotFound,
+    FunctionNotFound,
+    AssignmentToConstant,
+    TypeMismatch,
+    ArithmeticError,
+    DivisionByZero,
+    IndexOutOfBounds,
+    PropertyNotFound,
+    UnboundThis,
+    RuntimeThrow,
+    TooManyOperations,
+    TooManyCalls,
+    DataTooLarge,
+    JsonError,
+    HostError,
+}
+
+/// Primary Rhai error carrying structured kind, human-readable message, and 1-based source location.
+@derive(Eq, Show)
+pub struct RhaiError {
+    pub kind: RhaiErrorKind,
+    pub message: str,
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+}
+
+/// Lightweight evaluation error returned by host-registered native functions (`Engine.register_fn`).
+@derive(Eq, Show)
+pub struct EvalError {
+    pub kind: RhaiErrorKind,
+    pub message: str,
+}
+
+pub fn EvalError.new(message: str) -> EvalError {
+    EvalError { kind: RhaiErrorKind.HostError, message: message.clone() }
+}
+
+pub fn EvalError.with_kind(kind: RhaiErrorKind, message: str) -> EvalError {
+    EvalError { kind, message: message.clone() }
+}
+
+pub fn EvalError.to_rhai_error(e: EvalError, line: u64, col: u64, byte_offset: u64) -> RhaiError {
+    RhaiError {
+        kind: e.kind,
+        message: e.message.clone(),
+        line,
+        col,
+        byte_offset,
+    }
+}
+
+pub fn RhaiError.new(kind: RhaiErrorKind, message: str, line: u64, col: u64, byte_offset: u64) -> RhaiError {
+    RhaiError {
+        kind,
+        message: message.clone(),
+        line,
+        col,
+        byte_offset,
+    }
+}
+
+pub fn RhaiError.runtime(kind: RhaiErrorKind, message: str) -> RhaiError {
+    RhaiError {
+        kind,
+        message: message.clone(),
+        line: 0u64,
+        col: 0u64,
+        byte_offset: 0u64,
+    }
+}
+
+pub fn RhaiError.at_span(kind: RhaiErrorKind, message: str, span: Span) -> RhaiError {
+    RhaiError {
+        kind,
+        message: message.clone(),
+        line: span.line,
+        col: span.col,
+        byte_offset: span.byte_offset,
+    }
+}
+
+/// Returns `true` for uncatchable sandbox / resource-limit errors (`TooManyOperations`,
+/// `TooManyCalls`, `DataTooLarge`, `MaxDepthExceeded`).
+pub fn RhaiError.is_sandbox_limit(e: RhaiError) -> bool {
+    e.kind is .TooManyOperations | .TooManyCalls | .DataTooLarge | .MaxDepthExceeded
+}
+
+/// Human-readable one-line formatting including `line:col` when position info is available.
+pub fn RhaiError.format(e: RhaiError) -> str {
+    if e.line > 0u64 {
+        "${e.kind} at ${e.line}:${e.col}: ${e.message}"
+    } else {
+        "${e.kind}: ${e.message}"
+    }
+}

@@ -1,0 +1,210 @@
+/// High-level Rhai `Engine` API: compile scripts/expressions to reusable `Ast`s,
+/// configure anti-DoS `Limits`, register native Blood host functions (`register_fn`),
+/// evaluate with or without a mutable `Scope`, invoke script functions directly (`call_fn`),
+/// and read pure captured `print`/`debug` output.
+namespace rhai
+
+/// Main Rhai scripting engine (`caps: []`, 0 `unsafe`, native + `wasm32-unknown-unknown` safe).
+pub struct Engine {
+    priv rt: EvalRuntime,
+}
+
+/// Creates a new `Engine` with default sandbox settings (`max_call_levels = 64`,
+/// `max_expr_depth = 64`, `max_function_expr_depth = 32`).
+pub fn Engine.new() -> Engine {
+    Engine {
+        rt: EvalRuntime.new(Limits.default()),
+    }
+}
+
+/// Creates a new `Engine` with custom `Limits`.
+pub fn Engine.with_limits(limits: Limits) -> Engine {
+    Engine {
+        rt: EvalRuntime.new(limits),
+    }
+}
+
+// --- Sandbox & parser limit configuration ---
+
+pub fn Engine.limits(e: Engine) -> Limits {
+    e.rt.limits
+}
+
+pub fn Engine.set_limits(mut e: Engine, limits: Limits) {
+    e.rt.limits = limits
+}
+
+pub fn Engine.set_max_operations(mut e: Engine, max_ops: u64) {
+    e.rt.limits.max_operations = max_ops
+}
+
+pub fn Engine.set_max_call_levels(mut e: Engine, max_levels: u64) {
+    e.rt.limits.max_call_levels = max_levels
+}
+
+pub fn Engine.set_max_string_size(mut e: Engine, max_bytes: u64) {
+    e.rt.limits.max_string_size = max_bytes
+}
+
+pub fn Engine.set_max_array_size(mut e: Engine, max_elems: u64) {
+    e.rt.limits.max_array_size = max_elems
+}
+
+pub fn Engine.set_max_map_size(mut e: Engine, max_entries: u64) {
+    e.rt.limits.max_map_size = max_entries
+}
+
+pub fn Engine.set_max_expr_depths(mut e: Engine, max_expr_depth: u64, max_function_expr_depth: u64) {
+    e.rt.limits.max_expr_depth = max_expr_depth
+    e.rt.limits.max_function_expr_depth = max_function_expr_depth
+}
+
+// --- Host extensibility ---
+
+/// Registers a native Blood function callable from Rhai scripts with exact `(name, arity)`.
+/// Re-registering the same `(name, arity)` replaces the previous handler.
+pub fn Engine.register_fn(
+    mut e: Engine,
+    name: str,
+    arity: u64,
+    handler: fn([Dynamic]) -> Result<Dynamic, EvalError>,
+) {
+    for i in 0u64..e.rt.native_fns.len() {
+        if e.rt.native_fns[i].name == name && e.rt.native_fns[i].arity == arity {
+            e.rt.native_fns[i] = NativeFnEntry { name: name.clone(), arity, handler }
+            return ()
+        }
+    }
+    e.rt.native_fns.push(NativeFnEntry { name: name.clone(), arity, handler })
+}
+
+/// Registers a variadic native Blood function accepting any number of arguments.
+pub fn Engine.register_variadic_fn(
+    mut e: Engine,
+    name: str,
+    handler: fn([Dynamic]) -> Result<Dynamic, EvalError>,
+) {
+    e.register_fn(name, std.u64.MAX, handler)
+}
+
+// --- Compilation ---
+
+/// Compiles a full Rhai script into a reusable `Ast`.
+pub fn Engine.compile(e: Engine, src: str) -> Ast fails { RhaiError } {
+    parse_script(src, e.rt.limits.to_parse_config(false))?
+}
+
+/// Compiles a single Rhai expression (forbidding statements, assignments, and loops) into an `Ast`.
+pub fn Engine.compile_expression(e: Engine, src: str) -> Ast fails { RhaiError } {
+    parse_script(src, e.rt.limits.to_parse_config(true))?
+}
+
+// --- Evaluation ---
+
+/// Compiles and evaluates a Rhai script with an isolated empty scope, returning its `Dynamic` value.
+pub fn Engine.eval(mut e: Engine, src: str) -> Dynamic fails { RhaiError } {
+    let ast: Ast = e.compile(src)?
+    e.eval_ast(ast)?
+}
+
+/// Evaluates a pre-compiled `Ast` with an isolated empty scope.
+pub fn Engine.eval_ast(mut e: Engine, ast: Ast) -> Dynamic fails { RhaiError } {
+    let scope: Scope = Scope.new()
+    e.eval_ast_with_scope(mut scope, ast)?
+}
+
+/// Compiles and evaluates a Rhai script against `scope`, persisting top-level bindings back into `scope`.
+pub fn Engine.eval_with_scope(mut e: Engine, mut scope: Scope, src: str) -> Dynamic fails { RhaiError } {
+    let ast: Ast = e.compile(src)?
+    e.eval_ast_with_scope(mut scope, ast)?
+}
+
+/// Evaluates a pre-compiled `Ast` against `scope`, persisting top-level bindings back into `scope`.
+pub fn Engine.eval_ast_with_scope(mut e: Engine, mut scope: Scope, ast: Ast) -> Dynamic fails { RhaiError } {
+    let ast_id: u64 = e.rt.register_ast(ast)
+    e.rt.load_scope(scope)
+    let res: Result<Dynamic, RhaiError> = try eval_ast_root(mut e.rt, ast_id)
+    e.rt.save_scope(mut scope)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+/// Compiles and evaluates a single Rhai expression (statements/loops forbidden).
+pub fn Engine.eval_expression(mut e: Engine, src: str) -> Dynamic fails { RhaiError } {
+    let ast: Ast = e.compile_expression(src)?
+    e.eval_ast(ast)?
+}
+
+/// Compiles and evaluates a single Rhai expression against `scope`.
+pub fn Engine.eval_expression_with_scope(mut e: Engine, mut scope: Scope, src: str) -> Dynamic fails { RhaiError } {
+    let ast: Ast = e.compile_expression(src)?
+    e.eval_ast_with_scope(mut scope, ast)?
+}
+
+/// Compiles and runs a Rhai script, discarding its return value.
+pub fn Engine.run(mut e: Engine, src: str) fails { RhaiError } {
+    let _ = e.eval(src)?
+}
+
+/// Runs a Rhai script against `scope`, discarding its return value.
+pub fn Engine.run_with_scope(mut e: Engine, mut scope: Scope, src: str) fails { RhaiError } {
+    let _ = e.eval_with_scope(mut scope, src)?
+}
+
+/// Calls a named script function defined in `ast` with `args`, using `scope`.
+pub fn Engine.call_fn(
+    mut e: Engine,
+    mut scope: Scope,
+    ast: Ast,
+    name: str,
+    args: Vec<Dynamic>,
+) -> Dynamic fails { RhaiError } {
+    let ast_id: u64 = e.rt.register_ast(ast)
+    e.rt.load_scope(scope)
+    e.rt.op_count = 0u64
+    e.rt.call_level = 0u64
+    let fidx_opt: Option<u64> = find_script_fn(e.rt.ast_store[ast_id], name, args.len())
+    match fidx_opt {
+        .None => fail RhaiError.runtime(RhaiErrorKind.FunctionNotFound, "script function '${name}' with ${args.len()} arg(s) not found"),
+        .Some(fidx) => {
+            if e.rt.ast_store[ast_id].functions[fidx].is_private {
+                fail RhaiError.runtime(RhaiErrorKind.FunctionNotFound, "script function '${name}' is private")
+            }
+            let res: Result<(EvalFlow, Option<Dynamic>), RhaiError> =
+                try invoke_script_fn(mut e.rt, ast_id, fidx, .None, args, Span.zero())
+            e.rt.save_scope(mut scope)
+            match res {
+                .Ok(pair) => match pair.0 {
+                    .Val(v) | .Return(v) => v,
+                    .Thrown(tv, sp) => fail RhaiError.at_span(RhaiErrorKind.RuntimeThrow, tv.to_display_string(), sp),
+                    _ => Dynamic.Unit,
+                },
+                .Err(err) => fail err,
+            }
+        },
+    }
+}
+
+// --- Captured pure output (`print` / `debug`) & telemetry ---
+
+/// Borrows the lines emitted by Rhai `print(...)` and `debug(...)` calls.
+pub fn Engine.output(e: Engine) -> [str] {
+    e.rt.output.view_of()
+}
+
+/// Drains and returns all lines emitted by Rhai `print(...)` and `debug(...)` calls.
+pub fn Engine.take_output(mut e: Engine) -> Vec<str> {
+    std.mem.take(mut e.rt.output)
+}
+
+/// Clears the captured `print`/`debug` buffer.
+pub fn Engine.clear_output(mut e: Engine) {
+    e.rt.output.clear()
+}
+
+/// Returns the operation count executed during the most recent evaluation.
+pub fn Engine.last_operations(e: Engine) -> u64 {
+    e.rt.op_count
+}

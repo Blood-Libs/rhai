@@ -1,0 +1,229 @@
+/// Evaluator tests for operators, variables/constants, control flow, `switch`, loops,
+/// `try`/`catch`/`throw`, functions, recursion, overloading, UFCS, and closures.
+namespace rhai
+
+test "eval binary arithmetic bitwise shifts compound assignments and overflow checks" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("10 + 4")? == Dynamic.Int(14i64)
+    assert eng.eval("10 - 4")? == Dynamic.Int(6i64)
+    assert eng.eval("10 * 4")? == Dynamic.Int(40i64)
+    assert eng.eval("10 / 4")? == Dynamic.Int(2i64)
+    assert eng.eval("10 % 4")? == Dynamic.Int(2i64)
+    assert eng.eval("10 ** 4")? == Dynamic.Int(10000i64)
+    assert eng.eval("10 << 4")? == Dynamic.Int(160i64)
+    assert eng.eval("10 >> 4")? == Dynamic.Int(0i64)
+    assert eng.eval("10 & 4")? == Dynamic.Int(0i64)
+    assert eng.eval("10 | 4")? == Dynamic.Int(14i64)
+    assert eng.eval("10 ^ 4")? == Dynamic.Int(14i64)
+
+    // Compound assignments including negative shifts (upstream `tests/binary_ops.rs`)
+    assert eng.eval("let x = 10; x += 4; x -= 2; x *= 3; x /= 6; x %= 4; x")? == Dynamic.Int(2i64)
+    assert eng.eval("let x = 2; x **= 5; x")? == Dynamic.Int(32i64)
+    assert eng.eval("let x = 10; x <<= -1; x")? == Dynamic.Int(5i64)
+    assert eng.eval("let x = 10; x >>= -2; x")? == Dynamic.Int(40i64)
+    assert eng.eval("let x = 10; x &= 6; x |= 1; x ^= 3; x")? == Dynamic.Int(0i64)
+
+    // Mixed Int / Float promotion and comparisons
+    assert eng.eval("10 + 4.5")? == Dynamic.Float(14.5)
+    assert eng.eval("10.0 / 4")? == Dynamic.Float(2.5)
+    assert eng.eval("42 == 42.0 && 42.0 == 42 && !(42 != 42.0)")? == Dynamic.Bool(true)
+    assert eng.eval("\"x\" == 'x' && 'x' == \"x\" && \"hello\" > 'c'")? == Dynamic.Bool(true)
+    assert eng.eval("(0..3) != (0..=3) && (0..3) == (0..3)")? == Dynamic.Bool(true)
+
+    // Unary minus/plus chains (upstream `tests/unary_minus.rs`)
+    assert eng.eval("5 - -+ + + - -+-5")? == Dynamic.Int(0i64)
+
+    // Overflow & div-by-zero errors (upstream `tests/math.rs`)
+    assert (try eng.eval("9223372036854775807 + 1")).is_err()
+    assert (try eng.eval("-9223372036854775808 - 1")).is_err()
+    assert (try eng.eval("9223372036854775807 * 2")).is_err()
+    match (try eng.eval("42 / 0")) {
+        .Err(e) => assert e.kind is .DivisionByZero,
+        .Ok(_) => assert false,
+    }
+    match (try eng.eval("42 % 0")) {
+        .Err(e) => assert e.kind is .DivisionByZero,
+        .Ok(_) => assert false,
+    }
+}
+
+test "eval boolean short-circuiting vs eager bitwise boolean ops" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("let x = true; x || { throw; };")? == Dynamic.Bool(true)
+    assert eng.eval("let x = false; x && { throw; };")? == Dynamic.Bool(false)
+    assert (try eng.eval("let x = true; x | { throw; }")).is_err()
+    assert (try eng.eval("let x = false; x & { throw; }")).is_err()
+    assert eng.eval("true & (false | true)")? == Dynamic.Bool(true)
+    assert eng.eval("false & (false | true)")? == Dynamic.Bool(false)
+}
+
+test "eval let const shadowing and block scopes" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("let x = 10; { let x = 20; x += 5; } x")? == Dynamic.Int(10i64)
+    assert eng.eval("let x = 10; let x = x + 32; x")? == Dynamic.Int(42i64)
+    assert eng.eval("let u; u == ()")? == Dynamic.Bool(true)
+    assert eng.eval("const C = 42; C")? == Dynamic.Int(42i64)
+
+    match (try eng.eval("const C = 42; C = 99;")) {
+        .Err(e) => assert e.kind is .AssignmentToConstant,
+        .Ok(_) => assert false,
+    }
+    match (try eng.eval("const ARR = [1, 2]; ARR.push(3);")) {
+        .Err(e) => assert e.kind is .AssignmentToConstant,
+        .Ok(_) => assert false,
+    }
+}
+
+test "eval if else and switch with multi-patterns ranges guards and compounds" {
+    let eng: Engine = Engine.new()
+    let scope: Scope = Scope.new()
+    scope.push_int("x", 42i64)
+
+    assert eng.eval_with_scope(mut scope, "if x > 50 { 1 } else if x == 42 { 2 } else { 3 }")? == Dynamic.Int(2i64)
+    assert eng.eval("if false { 1 }")? == Dynamic.Unit
+
+    // Upstream `tests/switch.rs` cases
+    assert eng.eval("switch 2 { 1 => (), 2 => 'a', 42 => true }")? == Dynamic.Char(97u32)
+    assert eng.eval("switch 3 { 1 => (), 2 => 'a', 42 => true }")? == Dynamic.Unit
+    assert eng.eval("switch 3 { 1 => (), 2 => 'a', _ => 123 }")? == Dynamic.Int(123i64)
+    assert eng.eval_with_scope(mut scope, "switch 2 { 1 => (), 2 if x < 40 => 'a', 42 => true, _ => 123 }")? == Dynamic.Int(123i64)
+    assert eng.eval_with_scope(mut scope, "switch 2 { 1 => (), 2 if x > 40 => 'a', 42 => true, _ => 123 }")? == Dynamic.Char(97u32)
+    assert eng.eval_with_scope(mut scope, "switch x { 1 | 2 | 3 | 5..50 | 'x' | true => 123, 'z' => 'a' }")? == Dynamic.Int(123i64)
+    assert eng.eval_with_scope(mut scope, "switch x { 1..=41 => 1, 42..=42 => 2, _ => 3 }")? == Dynamic.Int(2i64)
+    assert eng.eval_with_scope(mut scope, "switch x { 1 => 123, 42 => { x / 2 }, _ => 999 }")? == Dynamic.Int(21i64)
+    assert eng.eval("let y = [1, 2, 3]; switch y { 42 => 1, [1, 2, 3] => 3, _ => 9 }")? == Dynamic.Int(3i64)
+    assert eng.eval("let y = #{a: 1, b: true, c: 'x'}; switch y { #{c: 'x', a: 1, b: true} => 7, _ => 0 }")? == Dynamic.Int(7i64)
+    assert eng.eval("let r = 1..42; switch r { 1 => (), 1..42 => true }")? == Dynamic.Bool(true)
+}
+
+test "eval while do-while do-until loop for break-val and continue" {
+    let eng: Engine = Engine.new()
+
+    // `while` with `break val` and `continue` (upstream `tests/while_loop.rs`)
+    assert eng.eval("let x = 0; while x < 10 { x += 1; if x > 5 { break x * 2; } if x > 3 { continue; } x += 3; }")? == Dynamic.Int(12i64)
+    assert eng.eval("let x = 0; let v = while x < 10 { if x % 5 == 0 { break 42; } x += 1; }; v")? == Dynamic.Int(42i64)
+
+    // `do ... while` and `do ... until`
+    assert eng.eval("let x = 0; do { x += 1; if x > 5 { break x * 2; } if x > 3 { continue; } x += 3; } while x < 10")? == Dynamic.Int(12i64)
+    assert eng.eval("do { break 42; } while false")? == Dynamic.Int(42i64)
+    assert eng.eval("let x = 0; do { x += 1; } until x == 5; x")? == Dynamic.Int(5i64)
+
+    // `loop`
+    assert eng.eval("let x = 0; let i = 0; loop { if i < 10 { i += 1; if x > 20 { continue; } x += i; } else { break; } } x")? == Dynamic.Int(21i64)
+
+    // `for` over exclusive/inclusive ranges, stepped ranges, arrays, strings, maps, and `(item, idx)`
+    assert eng.eval("let s = 0; for x in 1..10 { s += x; } s")? == Dynamic.Int(45i64)
+    assert eng.eval("let s = 0; for x in 1..=10 { s += x; } s")? == Dynamic.Int(55i64)
+    assert eng.eval("let s = 0; for x in range(1, 10, 2) { s += x; } s")? == Dynamic.Int(25i64)
+    assert eng.eval("let s = 0; for x in range(10, 1, -2) { s += x; } s")? == Dynamic.Int(30i64)
+    assert eng.eval("let s = 0; for (x, i) in [1, 2, 3, 4, 5] { s += x * (i + 1); } s")? == Dynamic.Int(55i64)
+    assert eng.eval("let out = \"\"; for (c, i) in \"abc\" { out += `$${i}:$${c},`; } out")? == Dynamic.String("0:a,1:b,2:c,")
+    assert eng.eval("let n = 0; for k in #{ a: 1, b: 2, c: 3 } { n += 1; } n")? == Dynamic.Int(3i64)
+    assert eng.eval("for n in 0..10 { let x = if n <= 5 { n }; x ?? break 42; }")? == Dynamic.Int(42i64)
+}
+
+test "eval try catch throw and rethrow" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("try { throw 42; } catch (x) { return x; }")? == Dynamic.Int(42i64)
+    assert eng.eval("try { throw 42; } catch { return 123; }")? == Dynamic.Int(123i64)
+    assert eng.eval("let x = 42; try { let y = x / 0; } catch { x = 0; } x")? == Dynamic.Int(0i64)
+    assert eng.eval("let err = 123; try { throw 42; } catch (err) { print(err); } err")? == Dynamic.Int(123i64)
+    assert eng.eval("try { throw #{ code: 404, msg: \"missing\" }; } catch (e) { e.code }")? == Dynamic.Int(404i64)
+
+    // Bare `throw;` inside `catch` re-throws original `DivisionByZero` error
+    match (try eng.eval("try { 42 / 0; } catch { throw; }")) {
+        .Err(e) => assert e.kind is .DivisionByZero,
+        .Ok(_) => assert false,
+    }
+    // Uncaught `throw` becomes `RuntimeThrow`
+    match (try eng.eval("if true { throw \"boom\" }")) {
+        .Err(e) => {
+            assert e.kind is .RuntimeThrow
+            assert e.message == "boom"
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "eval script functions recursion overloading UFCS this mutation and call_fn" {
+    let eng: Engine = Engine.new()
+
+    // Recursive Fibonacci
+    let fib_script: str = "fn fib(n) { if n <= 1 { return n; } fib(n - 1) + fib(n - 2) } fib(12)"
+    assert eng.eval(fib_script)? == Dynamic.Int(144i64)
+
+    // Recursive Quicksort in pure Rhai
+    let qsort_script: str = "
+        fn qsort(arr) {
+            if arr.len() <= 1 { return arr; }
+            let pivot = arr[0];
+            let less = [];
+            let eq = [];
+            let greater = [];
+            for x in arr {
+                if x < pivot { less.push(x); }
+                else if x > pivot { greater.push(x); }
+                else { eq.push(x); }
+            }
+            qsort(less) + eq + qsort(greater)
+        }
+        qsort([9, 3, 7, 1, 5, 3, 8, 2, 6, 4])
+    "
+    assert eng.eval(qsort_script)? == eng.eval("[1, 2, 3, 3, 4, 5, 6, 7, 8, 9]")?
+
+    // Function overloading by arity `(name, arity)`
+    let overload_script: str = "
+        fn calc(a) { a * 10 }
+        fn calc(a, b) { a + b }
+        fn calc(a, b, c) { a * b + c }
+        calc(2) + calc(3, 4) + calc(5, 6, 7)
+    "
+    assert eng.eval(overload_script)? == Dynamic.Int(20i64 + 7i64 + 37i64)
+
+    // Method-style call with `this` read and mutation writeback
+    assert eng.eval("fn add(n) { this + n } let x = 40; x.add(2)")? == Dynamic.Int(42i64)
+    assert eng.eval("fn add(n) { this += n; } let x = 40; x.add(2); x")? == Dynamic.Int(42i64)
+    assert eng.eval("fn mul2() { this *= 2; } let x = 21; x.mul2(); x")? == Dynamic.Int(42i64)
+
+    // UFCS `x.double()` calling `fn double(v)`
+    assert eng.eval("fn double(v) { v * 2 } let x = 21; x.double()")? == Dynamic.Int(42i64)
+
+    // `Engine.call_fn` & `private fn` protection
+    let ast: Ast = eng.compile("private fn secret(x) { x + 1 } fn public_fn(x) { secret(x) * 2 }")?
+    let scope: Scope = Scope.new()
+    let call_args: Vec<Dynamic> = Vec.new()
+    call_args.push(Dynamic.Int(20i64))
+    assert eng.call_fn(mut scope, ast, "public_fn", call_args)? == Dynamic.Int(42i64)
+    assert (try eng.call_fn(mut scope, ast, "secret", call_args)).is_err()
+}
+
+test "eval closures mutable captures currying FnPtr and this binding" {
+    let eng: Engine = Engine.new()
+
+    // Basic closure and `call()`
+    assert eng.eval("let add = |x, y| x + y; call(add, 40, 2)")? == Dynamic.Int(42i64)
+    assert eng.eval("let add = |x, y| x + y; add.call(40, 2)")? == Dynamic.Int(42i64)
+    assert eng.eval("let add = |x, y| x + y; let plus2 = add.curry(2); plus2.call(40)")? == Dynamic.Int(42i64)
+
+    // Mutable closure capture with shared cell + `is_shared`
+    assert eng.eval("let a = 41; let inc = |x| { a += x; }; inc.call(1); a")? == Dynamic.Int(42i64)
+    assert eng.eval("let a = 41; let b = 10; let inc = |x| { a += x; }; a.is_shared() && is_shared(a) && !b.is_shared()")? == Dynamic.Bool(true)
+
+    // Nested closures capturing outer variable (upstream `tests/closures.rs`)
+    let nested: str = "
+        let x = 8;
+        let res = |y, z| {
+            let w = 12;
+            return (|| x + y + z + w).call();
+        }.curry(15).call(2);
+        res + (|| x - 3).call()
+    "
+    assert eng.eval(nested)? == Dynamic.Int(42i64)
+
+    // Binding `this` via `obj.call(f)`
+    assert eng.eval("let foo = #{ x: 42 }; let f = || this.x; foo.call(f)")? == Dynamic.Int(42i64)
+    assert eng.eval("fn inc(n) { this += n; } let f = Fn(\"inc\"); let x = 40; x.call(f, 2); x")? == Dynamic.Int(42i64)
+
+    // Function name as FnPtr value
+    assert eng.eval("fn foo(x) { x + 1 } let f = foo; call(f, 41)")? == Dynamic.Int(42i64)
+}

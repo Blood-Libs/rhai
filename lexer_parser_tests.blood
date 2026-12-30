@@ -1,0 +1,164 @@
+/// Lexer and parser conformance tests ported from `rhaiscript/rhai`.
+namespace rhai
+
+test "lexer comments line nested block and shebang" {
+    let eng: Engine = Engine.new()
+    let v: Dynamic = eng.eval("#!/usr/bin/env rhai\n// line comment\nlet x = /* outer /* nested */ still outer */ 40;\n/* trailing */ x + 2")?
+    assert v == Dynamic.Int(42i64)
+
+    let err: Result<Ast, RhaiError> = try eng.compile("let x = 1;\n/* unterminated /* nested */")
+    match err {
+        .Err(e) => {
+            assert e.kind is .UnterminatedComment
+            assert e.line == 2u64
+            assert e.col == 1u64
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "lexer strings escapes doubled quotes raw strings and unicode" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("\"Test string: \\u2764\"")? == Dynamic.String("Test string: ❤")
+    assert eng.eval("\"Test string: \"\"\\u2764\"\"\"")? == Dynamic.String("Test string: \"❤\"")
+    assert eng.eval("\"Test string: \\x58\"")? == Dynamic.String("Test string: X")
+    assert eng.eval("\"\\\"hello\\\"\"")? == Dynamic.String("\"hello\"")
+    assert eng.eval("\"a\\nb\\tc\\r\\\\\"")? == Dynamic.String("a\nb\tc\r\\")
+    assert eng.eval("   \"Hello \\\n     world!\"")? == Dynamic.String("Hello world!")
+
+    // Raw strings with 1 and 2 hashes
+    assert eng.eval("#\"Test\"#")? == Dynamic.String("Test")
+    assert eng.eval("#\"\\n\\u2764\"#")? == Dynamic.String("\\n\\u2764")
+    assert eng.eval("##\"Test #\"inner\"# end\"##")? == Dynamic.String("Test #\"inner\"# end")
+    assert eng.eval("##\"Line1\nLine2\"## + \"!\"")? == Dynamic.String("Line1\nLine2!")
+
+    // Unterminated raw string reports line 1 col 1
+    let r1: Result<Ast, RhaiError> = try eng.compile("##\"unterminated\n\"#")
+    match r1 {
+        .Err(e) => {
+            assert e.kind is .UnterminatedString
+            assert e.line == 1u64
+            assert e.col == 1u64
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "lexer interpolated template strings including nested blocks and templates" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("let name = \"Rhai\"; `Hello $${name}, 1+2=$${1 + 2}!`")? == Dynamic.String("Hello Rhai, 1+2=3!")
+    assert eng.eval("`\nLine 1\nLine 2`")? == Dynamic.String("Line 1\nLine 2")
+    assert eng.eval("`\r\nLine 1\nLine 2`")? == Dynamic.String("Line 1\nLine 2")
+    assert eng.eval("`Raw \\n stays and ``backticks`` work`")? == Dynamic.String("Raw \\n stays and `backticks` work")
+    assert eng.eval("`Escaped \\$${1+2} literal`")? == Dynamic.String("Escaped $${1+2} literal")
+    assert eng.eval("let x = 20; `Block: $${let y = x * 2; y + 2}`")? == Dynamic.String("Block: 42")
+    assert eng.eval("let a = \"world\"; `outer $${`inner $${a}`}`")? == Dynamic.String("outer inner world")
+}
+
+test "lexer chars and number bases with underscore separators" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("'a'")? == Dynamic.Char(97u32)
+    assert eng.eval("'\\n'")? == Dynamic.Char(10u32)
+    assert eng.eval("'\\u2764'")? == Dynamic.Char(0x2764u32)
+    assert eng.eval("1_000_000")? == Dynamic.Int(1000000i64)
+    assert eng.eval("0xFF_00")? == Dynamic.Int(0xFF00i64)
+    assert eng.eval("0o755")? == Dynamic.Int(493i64)
+    assert eng.eval("0b1010_0101")? == Dynamic.Int(165i64)
+    assert eng.eval("1_2.5")? == Dynamic.Float(12.5)
+    assert eng.eval("1.5e-3")? == Dynamic.Float(0.0015)
+    assert eng.eval("3e2")? == Dynamic.Float(300.0)
+    assert eng.eval("-9223372036854775808")? == Dynamic.Int(std.i64.MIN)
+
+    // Ensure `1..5` and `(-5).abs()` do not confuse `.` with float literal
+    assert eng.eval("let s = 0; for i in 1..5 { s += i; } s")? == Dynamic.Int(10i64)
+    assert eng.eval("(-5).abs()")? == Dynamic.Int(5i64)
+}
+
+test "parser exact Rhai operator precedence and right-associative power" {
+    let eng: Engine = Engine.new()
+    assert eng.eval("2 + 3 * 4")? == Dynamic.Int(14i64)
+    assert eng.eval("(2 + 3) * 4")? == Dynamic.Int(20i64)
+    assert eng.eval("2 ** 3 ** 2")? == Dynamic.Int(512i64)
+    assert eng.eval("(-2 ** 3)")? == Dynamic.Int(-8i64)
+    assert eng.eval("2.0 ** -2.0")? == Dynamic.Float(0.25)
+    assert eng.eval("(-2.0 ** -2.0)")? == Dynamic.Float(0.25)
+    assert eng.eval("(-2.0 ** -2)")? == Dynamic.Float(0.25)
+
+    // In Rhai `<<` (210) binds tighter than `+` (150)
+    assert eng.eval("1 << 2 + 1")? == Dynamic.Int(5i64)
+    assert eng.eval("1 << (2 + 1)")? == Dynamic.Int(8i64)
+
+    // `&&` (60) binds tighter than `||` (30); `==` (90) tighter than `&&`/`||`
+    assert eng.eval("true || false && false")? == Dynamic.Bool(true)
+    assert eng.eval("let x = 0; if x == 10 || true { x = 1 } x")? == Dynamic.Int(1i64)
+
+    // `in` (110) and `!in` (110)
+    assert eng.eval("2 in [1, 2, 3] && 9 !in [1, 2, 3]")? == Dynamic.Bool(true)
+
+    // `??` (135)
+    assert eng.eval("() ?? () ?? 42")? == Dynamic.Int(42i64)
+    assert eng.eval("let a = (); a ??= 7; a ??= 99; a")? == Dynamic.Int(7i64)
+}
+
+test "parser diagnostics line column depth and expression-only mode" {
+    let eng: Engine = Engine.new()
+
+    // Error position line 3
+    let r_pos: Result<Ast, RhaiError> = try eng.compile("let a = 1;\nlet b = 2;\nlet c = ;")
+    match r_pos {
+        .Err(e) => {
+            assert e.line == 3u64
+            assert e.col == 9u64
+        },
+        .Ok(_) => assert false,
+    }
+
+    // `break` and `continue` outside loop rejected at compile time
+    let r_brk: Result<Ast, RhaiError> = try eng.compile("let x = 0; break;")
+    match r_brk {
+        .Err(e) => assert e.kind is .LoopBreakOutsideLoop,
+        .Ok(_) => assert false,
+    }
+    let r_cls_brk: Result<Ast, RhaiError> = try eng.compile("loop { let f = || { break; }; }")
+    match r_cls_brk {
+        .Err(e) => assert e.kind is .LoopBreakOutsideLoop,
+        .Ok(_) => assert false,
+    }
+
+    // Switch default arm validation
+    let r_sw1: Result<Ast, RhaiError> = try eng.compile("switch x { _ => 1, 2 => 3 }")
+    match r_sw1 {
+        .Err(e) => assert e.kind is .WrongSwitchDefault,
+        .Ok(_) => assert false,
+    }
+    let r_sw2: Result<Ast, RhaiError> = try eng.compile("switch x { 1 => 2, _ if true => 3 }")
+    match r_sw2 {
+        .Err(e) => assert e.kind is .WrongSwitchCondition,
+        .Ok(_) => assert false,
+    }
+
+    // Unit with spaces rejected (upstream `tests/unit.rs`)
+    let r_unit: Result<Ast, RhaiError> = try eng.compile("let x = ( ); x")
+    assert r_unit.is_err()
+
+    // `max_expr_depths` stops deeply nested expressions
+    eng.set_max_expr_depths(8u64, 4u64)
+    let r_depth: Result<Ast, RhaiError> = try eng.compile("((((((((((1))))))))))")
+    match r_depth {
+        .Err(e) => assert e.kind is .MaxDepthExceeded,
+        .Ok(_) => assert false,
+    }
+
+    // `compile_expression` / `eval_expression`
+    let eng2: Engine = Engine.new()
+    let scope: Scope = Scope.new()
+    scope.push_int("x", 10i64)
+    assert eng2.eval_expression_with_scope(mut scope, "2 + (x + 10) * 2")? == Dynamic.Int(42i64)
+    assert eng2.eval_expression_with_scope(mut scope, "if x > 0 { 42 } else { 123 }")? == Dynamic.Int(42i64)
+    assert eng2.eval_expression_with_scope(mut scope, "[1, 2, 3, 4].map(|v| v * v).reduce(|a, v| a + v, 0)")? == Dynamic.Int(30i64)
+    assert (try eng2.compile_expression("let a = 1")).is_err()
+    assert (try eng2.compile_expression("x = 42")).is_err()
+    assert (try eng2.compile_expression("40 + { 2 }")).is_err()
+    assert (try eng2.compile_expression("while true {}")).is_err()
+    assert (try eng2.compile_expression("eval(\"1+1\")")).is_err()
+}

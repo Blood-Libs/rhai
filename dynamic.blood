@@ -1,0 +1,793 @@
+/// Rhai dynamic runtime value model (`Dynamic`), adaptive small/SecureMap object map (`RhaiMap`),
+/// lexical `Scope` for host <-> script variable exchange, and RFC 8259 JSON bridge.
+namespace rhai
+
+/// Entry count at which `RhaiMap` automatically promotes from dense `Vec<(str, Dynamic)>`
+/// to HashDoS-resistant `std.SecureMap<str, Dynamic>`.
+pub const RHAI_MAP_PROMOTE_THRESHOLD: u64 = 16u64
+
+/// Deterministic SipHash key for `caps: []` pure operation.
+/// Host deployments with OS entropy can supply a per-request key via `RhaiMap.with_key`.
+pub fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x52u8, 0x48u8, 0x41u8, 0x49u8, 0x2Du8, 0x42u8, 0x4Cu8, 0x4Fu8,
+        0x4Fu8, 0x44u8, 0x2Du8, 0x56u8, 0x30u8, 0x32u8, 0x36u8, 0x7Au8,
+    ])
+}
+
+/// Adaptive object map: stays in a compact `Vec<(str, Dynamic)>` for small object literals
+/// (`< 16` entries) and transparently promotes to SipHash-backed `std.SecureMap<str, Dynamic>`
+/// when grown large to guarantee O(1) lookup and HashDoS protection.
+pub enum RhaiMap {
+    Small(Vec<(str, Dynamic)>),
+    Large(std.SecureMap<str, Dynamic>),
+}
+
+/// A captured outer variable attached to a Rhai closure (`|...| ...`).
+/// Holds an optional `cell_id` into the evaluator's shared cell table (for live mutable captures)
+/// alongside a fallback snapshot `value`.
+pub struct CaptureEntry {
+    pub name: str,
+    pub cell_id: Option<u64>,
+    pub value: Dynamic,
+    pub is_const: bool,
+}
+
+/// Runtime closure or curried function pointer payload.
+pub struct ClosureData {
+    /// Non-empty when this represents a curried `Fn("name")` pointer; empty for `|...| ...` closures.
+    pub fn_name: str,
+    /// Parameter names for anonymous closures.
+    pub params: Vec<str>,
+    /// AST registry index inside `Engine` owning `body_id`.
+    pub ast_id: u64,
+    /// Expression index of the closure body inside the registered `Ast`.
+    pub body_id: u64,
+    /// Captured outer bindings.
+    pub captures: Vec<CaptureEntry>,
+    /// Curried leading arguments (via `.curry(...)`).
+    pub curried: Vec<Dynamic>,
+}
+
+/// Dynamic runtime value representing every Rhai core type.
+pub enum Dynamic {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Char(u32),
+    String(str),
+    Blob(Vec<u8>),
+    Array(Vec<Dynamic>),
+    Map(RhaiMap),
+    Range(i64, i64, bool),
+    FnPtr(str),
+    Closure(ClosureData),
+}
+
+// --- RhaiMap operations ---
+
+pub fn RhaiMap.new() -> RhaiMap {
+    RhaiMap.Small(Vec.new())
+}
+
+pub fn RhaiMap.with_key(key: std.crypto.SipKey) -> RhaiMap {
+    RhaiMap.Large(std.SecureMap.with_key<str, Dynamic>(key))
+}
+
+pub fn RhaiMap.from_entries(move entries: Vec<(str, Dynamic)>) -> RhaiMap {
+    let m: RhaiMap = RhaiMap.new()
+    for pair in move entries {
+        m.insert(move pair.0, move pair.1)
+    }
+    m
+}
+
+pub fn RhaiMap.is_promoted(m: RhaiMap) -> bool {
+    m is .Large(_)
+}
+
+pub fn RhaiMap.len(m: RhaiMap) -> u64 {
+    match m {
+        .Small(xs) => xs.len(),
+        .Large(sm) => sm.len(),
+    }
+}
+
+pub fn RhaiMap.is_empty(m: RhaiMap) -> bool {
+    m.len() == 0u64
+}
+
+pub fn RhaiMap.contains(m: RhaiMap, key: str) -> bool {
+    match m {
+        .Small(xs) => {
+            for i in 0u64..xs.len() {
+                if xs[i].0 == key { return true }
+            }
+            false
+        },
+        .Large(sm) => sm.contains_str(key),
+    }
+}
+
+pub fn RhaiMap.get(m: RhaiMap, key: str) -> Option<Dynamic> {
+    match m {
+        .Small(xs) => {
+            for i in 0u64..xs.len() {
+                if xs[i].0 == key {
+                    return .Some(xs[i].1.clone())
+                }
+            }
+            .None
+        },
+        .Large(sm) => sm.get_cloned_str(key),
+    }
+}
+
+pub fn RhaiMap.insert(mut m: RhaiMap, move key: str, move val: Dynamic) {
+    match move m {
+        .Small(xs) => {
+            let updated: bool = for i in 0u64..xs.len() {
+                if xs[i].0 == key {
+                    xs[i].1 = val.clone()
+                    break true
+                }
+            } else { false }
+            if updated {
+                m = RhaiMap.Small(move xs)
+            } else if xs.len() + 1u64 >= RHAI_MAP_PROMOTE_THRESHOLD {
+                let sm: std.SecureMap<str, Dynamic> = std.SecureMap.with_key_and_capacity<str, Dynamic>(default_sip_key(), xs.len() + 1u64)
+                for pair in move xs {
+                    sm.insert(move pair.0, move pair.1)
+                }
+                sm.insert(move key, move val)
+                m = RhaiMap.Large(move sm)
+            } else {
+                xs.push((move key, move val))
+                m = RhaiMap.Small(move xs)
+            }
+        },
+        .Large(sm) => {
+            sm.insert(move key, move val)
+            m = RhaiMap.Large(move sm)
+        },
+    }
+}
+
+pub fn RhaiMap.remove(mut m: RhaiMap, key: str) -> Option<Dynamic> {
+    let removed: Option<Dynamic> = .None
+    match move m {
+        .Small(xs) => {
+            let found_idx: Option<u64> = .None
+            for i in 0u64..xs.len() {
+                if xs[i].0 == key {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .None => {
+                    m = RhaiMap.Small(move xs)
+                },
+                .Some(idx) => {
+                    let next: Vec<(str, Dynamic)> = Vec.with_capacity(xs.len() - 1u64)
+                    let cur: u64 = 0u64
+                    for pair in move xs {
+                        if cur == idx {
+                            removed = .Some(move pair.1)
+                        } else {
+                            next.push((move pair.0, move pair.1))
+                        }
+                        cur += 1u64
+                    }
+                    m = RhaiMap.Small(move next)
+                },
+            }
+        },
+        .Large(sm) => {
+            removed = sm.remove(key)
+            m = RhaiMap.Large(move sm)
+        },
+    }
+    removed
+}
+
+pub fn RhaiMap.clear(mut m: RhaiMap) {
+    m = RhaiMap.Small(Vec.new())
+}
+
+pub fn RhaiMap.keys(m: RhaiMap) -> Vec<str> {
+    match m {
+        .Small(xs) => {
+            let out: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                out.push(xs[i].0.clone())
+            }
+            out
+        },
+        .Large(sm) => sm.keys(),
+    }
+}
+
+pub fn RhaiMap.values(m: RhaiMap) -> Vec<Dynamic> {
+    match m {
+        .Small(xs) => {
+            let out: Vec<Dynamic> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                out.push(xs[i].1.clone())
+            }
+            out
+        },
+        .Large(sm) => sm.values(),
+    }
+}
+
+pub fn RhaiMap.entries(m: RhaiMap) -> Vec<(str, Dynamic)> {
+    match m {
+        .Small(xs) => xs.clone(),
+        .Large(sm) => {
+            let ks: [str] = sm.keys_view()
+            let vs: [Dynamic] = sm.values_view()
+            let out: Vec<(str, Dynamic)> = Vec.with_capacity(ks.len)
+            for i in 0u64..ks.len {
+                out.push((ks[i].clone(), vs[i].clone()))
+            }
+            out
+        },
+    }
+}
+
+pub fn RhaiMap.mixin(mut m: RhaiMap, other: RhaiMap) {
+    let entries: Vec<(str, Dynamic)> = other.entries()
+    for pair in move entries {
+        m.insert(move pair.0, move pair.1)
+    }
+}
+
+pub fn RhaiMap.fill_with(mut m: RhaiMap, other: RhaiMap) {
+    let entries: Vec<(str, Dynamic)> = other.entries()
+    for pair in move entries {
+        if !m.contains(pair.0) {
+            m.insert(move pair.0, move pair.1)
+        }
+    }
+}
+
+impl std.Eq for RhaiMap {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.len() != b.len() {
+            return false
+        }
+        let entries: Vec<(str, Dynamic)> = a.entries()
+        for i in 0u64..entries.len() {
+            let other: Option<Dynamic> = b.get(entries[i].0)
+            match other {
+                .None => return false,
+                .Some(bv) => {
+                    if !(entries[i].1 == bv) {
+                        return false
+                    }
+                },
+            }
+        }
+        true
+    }
+}
+
+impl std.Eq for CaptureEntry {
+    fn eq(a: Self, b: Self) -> bool {
+        a.name == b.name && a.cell_id == b.cell_id && a.is_const == b.is_const && a.value == b.value
+    }
+}
+
+impl std.Eq for ClosureData {
+    fn eq(a: Self, b: Self) -> bool {
+        a.fn_name == b.fn_name
+            && a.ast_id == b.ast_id
+            && a.body_id == b.body_id
+            && a.params == b.params
+            && a.curried == b.curried
+    }
+}
+
+impl std.Eq for Dynamic {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Unit, .Unit) => true,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.Int(x), .Int(y)) => x == y,
+            (.Float(x), .Float(y)) => x == y,
+            (.Char(x), .Char(y)) => x == y,
+            (.String(x), .String(y)) => x == y,
+            (.Blob(x), .Blob(y)) => x == y,
+            (.Array(x), .Array(y)) => x == y,
+            (.Map(x), .Map(y)) => x == y,
+            (.Range(s1, e1, i1), .Range(s2, e2, i2)) => s1 == s2 && e1 == e2 && i1 == i2,
+            (.FnPtr(x), .FnPtr(y)) => x == y,
+            (.Closure(x), .Closure(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+impl std.Show for Dynamic {
+    fn show(v: Self, mut out: str) {
+        out.push(v.to_debug_string())
+    }
+}
+
+// --- Dynamic constructors ---
+
+pub fn Dynamic.unit() -> Dynamic { Dynamic.Unit }
+pub fn Dynamic.bool(b: bool) -> Dynamic { Dynamic.Bool(b) }
+pub fn Dynamic.int(i: i64) -> Dynamic { Dynamic.Int(i) }
+pub fn Dynamic.float(f: f64) -> Dynamic { Dynamic.Float(f) }
+pub fn Dynamic.char(c: u32) -> Dynamic { Dynamic.Char(c) }
+pub fn Dynamic.string(s: str) -> Dynamic { Dynamic.String(s.clone()) }
+pub fn Dynamic.blob(move b: Vec<u8>) -> Dynamic { Dynamic.Blob(move b) }
+pub fn Dynamic.array(move xs: Vec<Dynamic>) -> Dynamic { Dynamic.Array(move xs) }
+pub fn Dynamic.map(move entries: Vec<(str, Dynamic)>) -> Dynamic { Dynamic.Map(RhaiMap.from_entries(move entries)) }
+pub fn Dynamic.from_map(move m: RhaiMap) -> Dynamic { Dynamic.Map(move m) }
+pub fn Dynamic.range(start: i64, end: i64, inclusive: bool) -> Dynamic { Dynamic.Range(start, end, inclusive) }
+pub fn Dynamic.fn_ptr(name: str) -> Dynamic { Dynamic.FnPtr(name.clone()) }
+
+// --- Dynamic predicates & typed accessors ---
+
+pub fn Dynamic.is_unit(v: Dynamic) -> bool { v is .Unit }
+pub fn Dynamic.is_bool(v: Dynamic) -> bool { v is .Bool(_) }
+pub fn Dynamic.is_int(v: Dynamic) -> bool { v is .Int(_) }
+pub fn Dynamic.is_float(v: Dynamic) -> bool { v is .Float(_) }
+pub fn Dynamic.is_char(v: Dynamic) -> bool { v is .Char(_) }
+pub fn Dynamic.is_string(v: Dynamic) -> bool { v is .String(_) }
+pub fn Dynamic.is_blob(v: Dynamic) -> bool { v is .Blob(_) }
+pub fn Dynamic.is_array(v: Dynamic) -> bool { v is .Array(_) }
+pub fn Dynamic.is_map(v: Dynamic) -> bool { v is .Map(_) }
+pub fn Dynamic.is_range(v: Dynamic) -> bool { v is .Range(_, _, _) }
+pub fn Dynamic.is_fn_ptr(v: Dynamic) -> bool { v is .FnPtr(_) | .Closure(_) }
+
+pub fn Dynamic.as_int(v: Dynamic) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_float(v: Dynamic) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_bool(v: Dynamic) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_char(v: Dynamic) -> Option<u32> {
+    match v {
+        .Char(c) => .Some(c),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_str(v: Dynamic) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_blob(v: Dynamic) -> Option<Vec<u8>> {
+    match v {
+        .Blob(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_array(v: Dynamic) -> Option<Vec<Dynamic>> {
+    match v {
+        .Array(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_map(v: Dynamic) -> Option<RhaiMap> {
+    match v {
+        .Map(m) => .Some(m.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Dynamic.as_map_entries(v: Dynamic) -> Option<Vec<(str, Dynamic)>> {
+    match v {
+        .Map(m) => .Some(m.entries()),
+        _ => .None,
+    }
+}
+
+/// Official Rhai `type_of(x)` type name string.
+pub fn Dynamic.type_name(v: Dynamic) -> str {
+    match v {
+        .Unit => "()",
+        .Bool(_) => "bool",
+        .Int(_) => "i64",
+        .Float(_) => "f64",
+        .Char(_) => "char",
+        .String(_) => "string",
+        .Blob(_) => "blob",
+        .Array(_) => "array",
+        .Map(_) => "map",
+        .Range(_, _, incl) => if incl { "range=<i64>" } else { "range<i64>" },
+        .FnPtr(_) => "Fn",
+        .Closure(_) => "Fn",
+    }
+}
+
+/// Formats a float in Rhai display style (`1.0` for whole numbers, shortest decimal otherwise).
+pub fn format_rhai_float(f: f64) -> str {
+    if f.is_nan() { return "NaN" }
+    if f.is_infinite() {
+        return if f < 0.0 { "-inf" } else { "inf" }
+    }
+    let out: str = ""
+    std.text.push_f64_shortest(mut out, f)
+    // Ensure whole floats retain `.0` (Rhai / Rust float Display convention)
+    if !out.contains(".") && !out.contains("e") && !out.contains("E") {
+        out.push(".0")
+    }
+    out
+}
+
+/// Formats a `Dynamic` as Rhai's `to_string` / `print` representation.
+pub fn Dynamic.to_display_string(v: Dynamic) -> str {
+    match v {
+        .Unit => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "$i",
+        .Float(f) => format_rhai_float(f),
+        .Char(c) => std.text.from_scalar(c),
+        .String(s) => s.clone(),
+        .Blob(bs) => format_blob_debug(bs.view_of()),
+        .Array(xs) => format_array_debug(xs.view_of()),
+        .Map(m) => format_map_debug(m),
+        .Range(s, e, incl) => if incl { "${s}..=${e}" } else { "${s}..${e}" },
+        .FnPtr(name) => "Fn(${name})",
+        .Closure(c) => if c.fn_name.is_empty() { "Fn(anonymous)" } else { "Fn(${c.fn_name})" },
+    }
+}
+
+/// Formats a `Dynamic` as Rhai's `debug` / `to_debug` representation.
+pub fn Dynamic.to_debug_string(v: Dynamic) -> str {
+    match v {
+        .Unit => "()",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "$i",
+        .Float(f) => format_rhai_float(f),
+        .Char(c) => "'${std.text.from_scalar(c)}'",
+        .String(s) => std.text.fmt_quoted(s),
+        .Blob(bs) => format_blob_debug(bs.view_of()),
+        .Array(xs) => format_array_debug(xs.view_of()),
+        .Map(m) => format_map_debug(m),
+        .Range(s, e, incl) => if incl { "${s}..=${e}" } else { "${s}..${e}" },
+        .FnPtr(name) => "Fn(${name})",
+        .Closure(c) => if c.fn_name.is_empty() { "Fn(anonymous)" } else { "Fn(${c.fn_name})" },
+    }
+}
+
+priv fn format_blob_debug(bs: [u8]) -> str {
+    let out: str = "["
+    for i in 0u64..bs.len {
+        if i > 0u64 { out.push(", ") }
+        std.text.push_u64(mut out, bs[i].to_u64())
+    }
+    out.push("]")
+    out
+}
+
+priv fn format_array_debug(xs: [Dynamic]) -> str {
+    let out: str = "["
+    for i in 0u64..xs.len {
+        if i > 0u64 { out.push(", ") }
+        out.push(xs[i].to_debug_string())
+    }
+    out.push("]")
+    out
+}
+
+priv fn format_map_debug(m: RhaiMap) -> str {
+    let entries: Vec<(str, Dynamic)> = m.entries()
+    let out: str = "#{"
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(std.text.fmt_quoted(entries[i].0))
+        out.push(": ")
+        out.push(entries[i].1.to_debug_string())
+    }
+    out.push("}")
+    out
+}
+
+// --- RFC 8259 JSON bridge ---
+
+/// Parses a strict RFC 8259 JSON string into a `Dynamic` value (`null` -> `Unit`,
+/// integers -> `Int`, fractional/exponential numbers -> `Float`, strings -> `String`,
+/// arrays -> `Array`, objects -> `Map`).
+pub fn Dynamic.from_json(json_str: str) -> Dynamic fails { RhaiError } {
+    let jv: std.json.Value = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { at, expected, found, .. } => {
+            fail RhaiError.new(
+                RhaiErrorKind.JsonError,
+                "invalid JSON: expected ${expected}, found ${found}",
+                1u64,
+                at + 1u64,
+                at,
+            )
+        }
+    }
+    json_value_to_dynamic(jv)?
+}
+
+priv fn json_value_to_dynamic(jv: std.json.Value) -> Dynamic fails { RhaiError } {
+    match jv {
+        .Null => Dynamic.Unit,
+        .Bool { value } => Dynamic.Bool(value),
+        .Number { value } => {
+            let txt: str = value.text
+            if !txt.contains(".") && !txt.contains("e") && !txt.contains("E") {
+                let parsed: Option<i64> = try { .Some(std.num.parse_i64(txt)?) } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None
+                }
+                if parsed is .Some(n) {
+                    return Dynamic.Int(n)
+                }
+            }
+            let f: f64 = try { std.num.parse_f64(txt)? } catch {
+                std.Malformed { at } => fail RhaiError.new(RhaiErrorKind.JsonError, "invalid JSON number: ${txt}", 1u64, at + 1u64, at)
+            }
+            Dynamic.Float(f)
+        },
+        .Str { value } => Dynamic.String(value.clone()),
+        .List { items } => {
+            let out: Vec<Dynamic> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(json_value_to_dynamic(items.get(i))?)
+            }
+            Dynamic.Array(move out)
+        },
+        .Object { keys, values } => {
+            let m: RhaiMap = RhaiMap.new()
+            for i in 0u64..keys.len() {
+                let dv: Dynamic = json_value_to_dynamic(values.get(i))?
+                m.insert(keys.get(i).clone(), move dv)
+            }
+            Dynamic.Map(move m)
+        },
+    }
+}
+
+/// Serializes a `Dynamic` value to compact RFC 8259 JSON.
+pub fn Dynamic.to_json(v: Dynamic) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_dynamic_json(v, mut out)
+    try { out.to_str()? } catch { std.Malformed { .. } => "null" }
+}
+
+priv fn write_json_escaped_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            let hex: str = std.text.fmt_hex_u64(b.to_u64(), 2u64)
+            out.push_str(hex)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_dynamic_json(v: Dynamic, mut out: std.bytes.Bytes) {
+    match v {
+        .Unit => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(i) => out.push_i64(i),
+        .Float(f) => {
+            if !f.is_finite() {
+                out.push_str("null")
+            } else {
+                let s: str = ""
+                std.text.push_f64_shortest(mut s, f)
+                out.push_str(s)
+            }
+        },
+        .Char(c) => write_json_escaped_str(std.text.from_scalar(c), mut out),
+        .String(s) => write_json_escaped_str(s, mut out),
+        .Blob(bs) => {
+            out.push_byte('[')
+            for i in 0u64..bs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_u64(bs[i].to_u64())
+            }
+            out.push_byte(']')
+        },
+        .Array(xs) => {
+            out.push_byte('[')
+            for i in 0u64..xs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_dynamic_json(xs[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Map(m) => {
+            let entries: Vec<(str, Dynamic)> = m.entries()
+            out.push_byte('{')
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_json_escaped_str(entries[i].0, mut out)
+                out.push_byte(':')
+                write_dynamic_json(entries[i].1, mut out)
+            }
+            out.push_byte('}')
+        },
+        .Range(s, e, incl) => {
+            out.push_str("{\"start\":")
+            out.push_i64(s)
+            out.push_str(",\"end\":")
+            out.push_i64(e)
+            out.push_str(",\"inclusive\":")
+            out.push_str(if incl { "true" } else { "false" })
+            out.push_byte('}')
+        },
+        .FnPtr(name) => write_json_escaped_str("Fn(${name})", mut out),
+        .Closure(c) => {
+            let label: str = if c.fn_name.is_empty() { "Fn(anonymous)" } else { "Fn(${c.fn_name})" }
+            write_json_escaped_str(label, mut out)
+        },
+    }
+}
+
+// --- Scope (host <-> script variable container) ---
+
+/// One binding inside a `Scope` (mutable `let` or immutable `const`).
+@derive(Eq, Show)
+pub struct ScopeEntry {
+    pub name: str,
+    pub value: Dynamic,
+    pub is_const: bool,
+}
+
+/// Variable scope passed to `Engine.eval_with_scope` / `Engine.eval_ast_with_scope`.
+/// Variables added by the script persist in `Scope` after evaluation, matching `rhaiscript/rhai`.
+@derive(Eq, Show)
+pub struct Scope {
+    pub entries: Vec<ScopeEntry>,
+}
+
+pub fn Scope.new() -> Scope {
+    Scope { entries: Vec.new() }
+}
+
+pub fn Scope.len(s: Scope) -> u64 {
+    s.entries.len()
+}
+
+pub fn Scope.is_empty(s: Scope) -> bool {
+    s.entries.is_empty()
+}
+
+pub fn Scope.clear(mut s: Scope) {
+    s.entries.clear()
+}
+
+/// Pushes a mutable variable into the scope (shadowing any previous entry of the same name).
+pub fn Scope.push(mut s: Scope, name: str, move value: Dynamic) {
+    s.entries.push(ScopeEntry { name: name.clone(), value: move value, is_const: false })
+}
+
+/// Pushes an immutable constant into the scope (`const` semantics inside Rhai scripts).
+pub fn Scope.push_constant(mut s: Scope, name: str, move value: Dynamic) {
+    s.entries.push(ScopeEntry { name: name.clone(), value: move value, is_const: true })
+}
+
+pub fn Scope.push_int(mut s: Scope, name: str, value: i64) {
+    s.push(name, Dynamic.Int(value))
+}
+
+pub fn Scope.push_float(mut s: Scope, name: str, value: f64) {
+    s.push(name, Dynamic.Float(value))
+}
+
+pub fn Scope.push_bool(mut s: Scope, name: str, value: bool) {
+    s.push(name, Dynamic.Bool(value))
+}
+
+pub fn Scope.push_str(mut s: Scope, name: str, value: str) {
+    s.push(name, Dynamic.String(value.clone()))
+}
+
+/// Sets the value of an existing variable (most recent shadowing entry), or pushes a new mutable entry.
+pub fn Scope.set_value(mut s: Scope, name: str, move value: Dynamic) {
+    let i: u64 = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.entries[i].name == name {
+            s.entries[i].value = move value
+            return ()
+        }
+    }
+    s.entries.push(ScopeEntry { name: name.clone(), value: move value, is_const: false })
+}
+
+/// Looks up the most recent binding for `name`.
+pub fn Scope.get_value(s: Scope, name: str) -> Option<Dynamic> {
+    let i: u64 = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.entries[i].name == name {
+            return .Some(s.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Scope.contains(s: Scope, name: str) -> bool {
+    let i: u64 = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.entries[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Scope.is_constant(s: Scope, name: str) -> Option<bool> {
+    let i: u64 = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.entries[i].name == name {
+            return .Some(s.entries[i].is_const)
+        }
+    }
+    .None
+}
+
+pub fn Scope.remove(mut s: Scope, name: str) -> Option<Dynamic> {
+    let i: u64 = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.entries[i].name == name {
+            let val: Dynamic = s.entries[i].value.clone()
+            let next: Vec<ScopeEntry> = Vec.with_capacity(s.entries.len() - 1u64)
+            for j in 0u64..s.entries.len() {
+                if j != i {
+                    next.push(s.entries[j].clone())
+                }
+            }
+            s.entries = move next
+            return .Some(move val)
+        }
+    }
+    .None
+}

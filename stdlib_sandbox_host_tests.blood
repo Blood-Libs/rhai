@@ -1,0 +1,308 @@
+/// Tests for Rhai built-in stdlib (Strings, Arrays, Maps, Blobs, Math, JSON, print/debug),
+/// `RhaiMap` automatic `SecureMap` promotion, `Scope` host integration, `Engine.register_fn`,
+/// and anti-DoS sandbox `Limits`.
+namespace rhai
+
+test "stdlib strings indexing slicing and methods" {
+    let eng: Engine = Engine.new()
+
+    // Negative indexing, char replacement, and slice assignment (upstream `tests/string.rs`)
+    assert eng.eval("let s = \"hello\"; s[1]")? == Dynamic.Char(101u32)
+    assert eng.eval("let s = \"hello\"; s[-1]")? == Dynamic.Char(111u32)
+    assert eng.eval("let s = \"hello\"; s[1..3]")? == Dynamic.String("el")
+    assert eng.eval("let s = \"hello\"; s[1..=3]")? == Dynamic.String("ell")
+    assert eng.eval("let s = \"hello\"; s[..2]")? == Dynamic.String("he")
+    assert eng.eval("let s = \"hello\"; s[2..]")? == Dynamic.String("llo")
+    assert eng.eval("let s = \"hello\"; s[..]")? == Dynamic.String("hello")
+    assert eng.eval("let s = \"hello\"; s[1..-1]")? == Dynamic.String("ell")
+    assert eng.eval("let s = \"hello\"; s[-1] = 'x'; s")? == Dynamic.String("hellx")
+    assert eng.eval("let s = \"hello\"; s[1..3] = \"iii\"; s")? == Dynamic.String("hiiilo")
+
+    // String methods
+    assert eng.eval("\"❤ hi\".len()")? == Dynamic.Int(4i64)
+    assert eng.eval("\"❤ hi\".bytes()")? == Dynamic.Int(6i64)
+    assert eng.eval("\"abc\".chars().len()")? == Dynamic.Int(3i64)
+    assert eng.eval("\"hello world\".contains(\"world\") && \"hello\".starts_with(\"he\") && \"hello\".ends_with(\"lo\")")? == Dynamic.Bool(true)
+    assert eng.eval("\"❤❤❤ hello! ❤❤❤\".index_of('❤', 5)")? == Dynamic.Int(11i64)
+    assert eng.eval("\"hello! ❤❤❤\".sub_string(-2, 2)")? == Dynamic.String("❤❤")
+    assert eng.eval("\"hello\".to_upper()")? == Dynamic.String("HELLO")
+    assert eng.eval("\"HELLO\".to_lower()")? == Dynamic.String("hello")
+    assert eng.eval("let s = \"  hi  \"; s.trim(); s")? == Dynamic.String("hi")
+    assert eng.eval("let s = \"a-b-c\"; s.replace(\"-\", \"_\"); s")? == Dynamic.String("a_b_c")
+    assert eng.eval("\"a,b,c\".split(\",\").join(\"|\")")? == Dynamic.String("a|b|c")
+    assert eng.eval("let s = \"hi\"; s.pad(5, '!'); s")? == Dynamic.String("hi!!!")
+    assert eng.eval("parse_int(\"42\") + parse_int(\"ff\", 16) + parse_int(\"101\", 2)")? == Dynamic.Int(42i64 + 255i64 + 5i64)
+    assert eng.eval("parse_float(\"3.5\") * 2.0")? == Dynamic.Float(7.0)
+    assert eng.eval("to_string(42) + \"!\"")? == Dynamic.String("42!")
+}
+
+test "stdlib arrays mutations slicing and higher-order functions" {
+    let eng: Engine = Engine.new()
+
+    // Indexing, negative indexing, push/pop/shift/insert/remove/reverse/append
+    assert eng.eval("let a = [1, 2, 3]; a[-1]")? == Dynamic.Int(3i64)
+    assert eng.eval("let a = [1, 2, 3]; a.push(4); a.pop()")? == Dynamic.Int(4i64)
+    assert eng.eval("let a = [10, 20, 30]; let f = a.shift(); [f, a.len(), a.first(), a.last()]")? == eng.eval("[10, 2, 20, 30]")?
+    assert eng.eval("let x = [2, 9]; x.insert(-1, 1); x.insert(999, 3); x.insert(-9, 99); let r = x.remove(2); x.append([4, 5]); x")? == eng.eval("[99, 2, 9, 3, 4, 5]")?
+    assert eng.eval("let a = [1, 2, 3]; a.reverse(); a")? == eng.eval("[3, 2, 1]")?
+
+    // Sort & dedup (default and with closures)
+    assert eng.eval("let a = [5, 1, 4, 2, 3]; a.sort(); a")? == eng.eval("[1, 2, 3, 4, 5]")?
+    assert eng.eval("let a = [5, 1, 4, 2, 3]; a.sort(|x, y| y - x); a")? == eng.eval("[5, 4, 3, 2, 1]")?
+    assert eng.eval("let a = [1, 2, 2, 2, 3, 3, 2]; a.dedup(); a")? == eng.eval("[1, 2, 3, 2]")?
+
+    // Extract, drain, retain, contains, index_of, join
+    assert eng.eval("let y = [1, 2, 3, 4, 5]; y.extract(1..=3)")? == eng.eval("[2, 3, 4]")?
+    assert eng.eval("let y = [1, 2, 3, 4, 5]; let d = y.drain(1, 2); [d, y]")? == eng.eval("[[2, 3], [1, 4, 5]]")?
+    assert eng.eval("let y = [1, 2, 3, 4, 5]; let r = y.retain(|v| v % 2 == 1); [r, y]")? == eng.eval("[[2, 4], [1, 3, 5]]")?
+    assert eng.eval("[10, 20, 30].contains(20) && [10, 20, 30].index_of(30) == 2")? == Dynamic.Bool(true)
+    assert eng.eval("[1, 2, 3].join(\"-\")")? == Dynamic.String("1-2-3")
+
+    // Higher-order: map, filter, reduce, reduce_rev, some, all, for_each, find, zip
+    assert eng.eval("[1, 2, 3, 4, 5].map(|x| x * 2).filter(|x| x > 4).reduce(|acc, v| acc + v, 0)")? == Dynamic.Int(24i64)
+    assert eng.eval("[1, 2, 3, 4].reduce(|r, v, i| r + v * i, 0)")? == Dynamic.Int(20i64)
+    assert eng.eval("[\"a\", \"b\", \"c\"].reduce_rev(|acc, v| acc + v, \"\")")? == Dynamic.String("cba")
+    assert eng.eval("[1, 2, 3].some(|x| x == 2) && ![1, 2, 3].some(|x| x > 5)")? == Dynamic.Bool(true)
+    assert eng.eval("[2, 4, 6].all(|x| x % 2 == 0) && ![2, 3, 6].all(|x| x % 2 == 0)")? == Dynamic.Bool(true)
+    assert eng.eval("let total = 0; [10, 20, 30].for_each(|x| { total += x; }); total")? == Dynamic.Int(60i64)
+    assert eng.eval("[1, 4, 9, 16].find(|x| x > 5)")? == Dynamic.Int(9i64)
+    assert eng.eval("[1, 2, 3].zip([10, 20, 30], |a, b| a + b)")? == eng.eval("[11, 22, 33]")?
+}
+
+test "stdlib maps optional chaining OOP methods and SecureMap promotion" {
+    let eng: Engine = Engine.new()
+
+    // Object map access, mutation, optional chaining `?.` and `?[`
+    assert eng.eval("let m = #{ a: 1, \"b\": 2 }; m.a + m[\"b\"]")? == Dynamic.Int(3i64)
+    assert eng.eval("let m = #{ a: 1 }; m.missing == ()")? == Dynamic.Bool(true)
+    assert eng.eval("let a = [#{ s: \"hello\" }]; a[0].s[2] = 'X'; a[0].s")? == Dynamic.String("heXlo")
+    assert eng.eval("let m = #{ user: #{ name: \"Ada\" } }; [m?.user?.name, m?.ghost?.name, m?.ghost?[0]]")? == eng.eval("[\"Ada\", (), ()]")?
+
+    // Map methods: len, is_empty, keys, values, contains, get, remove, mixin, fill_with, clear
+    assert eng.eval("let m = #{ a: 1, b: 2 }; m.mixin(#{ b: 20, c: 3 }); m.fill_with(#{ a: 99, d: 4 }); [m.len(), m.a, m.b, m.c, m.d]")? == eng.eval("[4, 1, 20, 3, 4]")?
+    assert eng.eval("let m = #{ a: 1, b: 2 }; let old = m.remove(\"a\"); [old, m.contains(\"a\"), m.contains(\"b\")]")? == eng.eval("[1, false, true]")?
+    assert eng.eval("let m = #{ a: 1 }; m.clear(); m.is_empty()")? == Dynamic.Bool(true)
+
+    // OOP method stored inside map using `this`
+    assert eng.eval("let obj = #{ val: 40, inc: |n| { this.val += n; this.val } }; obj.inc(2) + obj.val")? == Dynamic.Int(84i64)
+
+    // Automatic promotion from `Small` to `SecureMap` (`Large`) at >= 16 entries
+    let promo_script: str = "
+        let m = #{};
+        for i in 0..32 {
+            m[`k_$${i}`] = i * 3;
+        }
+        m
+    "
+    let big_val: Dynamic = eng.eval(promo_script)?
+    match big_val.as_map() {
+        .Some(bm) => {
+            assert bm.is_promoted()
+            assert bm.len() == 32u64
+            assert bm.get("k_0") == .Some(Dynamic.Int(0i64))
+            assert bm.get("k_15") == .Some(Dynamic.Int(45i64))
+            assert bm.get("k_31") == .Some(Dynamic.Int(93i64))
+        },
+        .None => assert false,
+    }
+}
+
+test "stdlib math types json print debug capture and eval" {
+    let eng: Engine = Engine.new()
+
+    assert eng.eval("abs(-42)")? == Dynamic.Int(42i64)
+    assert eng.eval("sign(-9) + sign(0) + sign(7)")? == Dynamic.Int(0i64)
+    assert eng.eval("min(10, 3) + max(10, 3)")? == Dynamic.Int(13i64)
+    assert eng.eval("floor(3.7) == 3.0 && ceiling(3.1) == 4.0 && round(3.5) == 4.0")? == Dynamic.Bool(true)
+    assert eng.eval("int(3.9) == 3.0 && to_int(3.9) == 3 && float(4) == 4.0")? == Dynamic.Bool(true)
+    assert eng.eval("sqrt(16.0) == 4.0 && pow(2, 10) == 1024")? == Dynamic.Bool(true)
+    assert eng.eval("log10(1000.0) == 3.0")? == Dynamic.Bool(true)
+    assert eng.eval("abs(sin(PI() / 6.0) - 0.5) < 0.0001 && abs(cos(0.0) - 1.0) < 0.0001 && abs(tan(0.0)) < 0.0001")? == Dynamic.Bool(true)
+    assert eng.eval("abs(ln(exp(2.0)) - 2.0) < 0.0001")? == Dynamic.Bool(true)
+    assert eng.eval("(0.0 / 0.0).is_nan() && (1.0 / 0.0).is_infinite() && (42.0).is_finite()")? == Dynamic.Bool(true)
+    assert eng.eval("7.is_odd() && !7.is_even() && 8.is_even()")? == Dynamic.Bool(true)
+    assert eng.eval("[type_of(()), type_of(true), type_of(1), type_of(1.0), type_of('a'), type_of(\"s\"), type_of([]), type_of(#{})]")? == eng.eval("[\"()\", \"bool\", \"i64\", \"f64\", \"char\", \"string\", \"array\", \"map\"]")?
+
+    // JSON parse_json / to_json & Dynamic bridge
+    let parsed: Dynamic = eng.eval("let m = parse_json(\"{\\\"name\\\":\\\"Rhai\\\",\\\"ver\\\":1,\\\"exp\\\":1.5e-2,\\\"tags\\\":[\\\"fast\\\",\\\"safe\\\"]}\"); m")?
+    match parsed.as_map() {
+        .Some(pm) => {
+            assert pm.get("name") == .Some(Dynamic.String("Rhai"))
+            assert pm.get("ver") == .Some(Dynamic.Int(1i64))
+            assert pm.get("exp") == .Some(Dynamic.Float(0.015))
+        },
+        .None => assert false,
+    }
+    let json_text: str = parsed.to_json()
+    let rt_val: Dynamic = Dynamic.from_json(json_text)?
+    assert rt_val == parsed
+
+    // Pure `print` & `debug` captured without stdout capability
+    eng.clear_output()
+    eng.run("print(\"hello\", 42); debug(\"ok\");")?
+    let out: Vec<str> = eng.take_output()
+    assert out.len() == 2u64
+    assert out[0] == "hello 42"
+    assert out[1] == "\"ok\""
+    assert eng.output().len == 0u64
+
+    // Dynamic `eval` inside current scope
+    assert eng.eval("let foo = 40; eval(\"let bar = 2;\"); foo + bar")? == Dynamic.Int(42i64)
+}
+
+priv fn host_add(args: [Dynamic]) -> Result<Dynamic, EvalError> {
+    match (args[0], args[1]) {
+        (.Int(a), .Int(b)) => .Ok(Dynamic.Int(a + b)),
+        _ => .Err(EvalError.with_kind(RhaiErrorKind.TypeMismatch, "host_add expects (int, int)")),
+    }
+}
+
+priv fn host_triple(args: [Dynamic]) -> Result<Dynamic, EvalError> {
+    match args[0] {
+        .Int(a) => .Ok(Dynamic.Int(a * 3i64)),
+        _ => .Err(EvalError.new("host_triple expects int")),
+    }
+}
+
+priv fn host_sum_all(args: [Dynamic]) -> Result<Dynamic, EvalError> {
+    let total: i64 = 0i64
+    for i in 0u64..args.len {
+        match args[i] {
+            .Int(n) => { total += n },
+            _ => return .Err(EvalError.new("sum_all expects ints")),
+        }
+    }
+    .Ok(Dynamic.Int(total))
+}
+
+test "host Scope exchange reusable Ast and Engine.register_fn" {
+    let eng: Engine = Engine.new()
+    eng.register_fn("host_add", 2u64, host_add)
+    eng.register_fn("host_add", 1u64, host_triple)
+    eng.register_variadic_fn("sum_all", host_sum_all)
+
+    // Exact arity overload + UFCS + variadic + error catching
+    assert eng.eval("host_add(40, 2)")? == Dynamic.Int(42i64)
+    assert eng.eval("host_add(14)")? == Dynamic.Int(42i64)
+    assert eng.eval("40.host_add(2)")? == Dynamic.Int(42i64)
+    assert eng.eval("sum_all(10, 20, 12)")? == Dynamic.Int(42i64)
+    assert eng.eval("try { host_add(\"bad\", 1) } catch (e) { e }")? == Dynamic.String("host_add expects (int, int)")
+
+    // Scope persistence & reusable compiled AST
+    let ast: Ast = eng.compile("let doubled = base * 2; doubled + bonus")?
+    let s1: Scope = Scope.new()
+    s1.push_int("base", 10i64)
+    s1.push_constant("bonus", Dynamic.Int(5i64))
+    assert eng.eval_ast_with_scope(mut s1, ast)? == Dynamic.Int(25i64)
+    assert s1.get_value("doubled") == .Some(Dynamic.Int(20i64))
+    assert s1.is_constant("bonus") == .Some(true)
+
+    let s2: Scope = Scope.new()
+    s2.push_int("base", 100i64)
+    s2.push_int("bonus", 7i64)
+    assert eng.eval_ast_with_scope(mut s2, ast)? == Dynamic.Int(207i64)
+}
+
+test "sandbox Limits defeat infinite loops recursion bombs and memory bombs" {
+    // 1. max_operations defeats infinite loops AND cannot be caught by try/catch
+    let eng: Engine = Engine.new()
+    eng.set_max_operations(500u64)
+    assert eng.eval("let s = 0; for i in 0..10 { s += i; } s")? == Dynamic.Int(45i64)
+
+    match (try eng.run("loop {}")) {
+        .Err(e) => assert e.kind is .TooManyOperations,
+        .Ok(_) => assert false,
+    }
+    match (try eng.run("while true {}")) {
+        .Err(e) => assert e.kind is .TooManyOperations,
+        .Ok(_) => assert false,
+    }
+    match (try eng.run("do {} while true")) {
+        .Err(e) => assert e.kind is .TooManyOperations,
+        .Ok(_) => assert false,
+    }
+    match (try eng.run("try { loop {} } catch { 1 }")) {
+        .Err(e) => assert e.kind is .TooManyOperations,
+        .Ok(_) => assert false,
+    }
+
+    // 2. max_call_levels defeats stack overflow recursion (uncatchable)
+    let eng_rec: Engine = Engine.new()
+    eng_rec.set_max_call_levels(16u64)
+    match (try eng_rec.eval("fn boom(n) { boom(n + 1) } try { boom(0) } catch { 0 }")) {
+        .Err(e) => assert e.kind is .TooManyCalls,
+        .Ok(_) => assert false,
+    }
+
+    // 3. max_string_size defeats literal, concat bomb, and pad bomb
+    let eng_str: Engine = Engine.new()
+    eng_str.set_max_string_size(12u64)
+    match (try eng_str.eval("\"this string is definitely too long\"")) {
+        .Err(e) => assert e.kind is .DataTooLarge,
+        .Ok(_) => assert false,
+    }
+    match (try eng_str.eval("let s = \"hello\"; s.pad(100, '!'); s")) {
+        .Err(e) => assert e.kind is .DataTooLarge,
+        .Ok(_) => assert false,
+    }
+    match (try eng_str.eval("let s = \"aaaa\"; s + s + s + s")) {
+        .Err(e) => assert e.kind is .DataTooLarge,
+        .Ok(_) => assert false,
+    }
+
+    // 4. max_array_size defeats literal, push loop, and nested container explosion
+    let eng_arr: Engine = Engine.new()
+    eng_arr.set_max_array_size(8u64)
+    match (try eng_arr.eval("let a = [1, 2]; for i in 0..20 { a.push(i); } a")) {
+        .Err(e) => assert e.kind is .DataTooLarge,
+        .Ok(_) => assert false,
+    }
+    match (try eng_arr.eval("let a = [1, 2, 3]; let b = [a, a, a]; b")) {
+        .Err(e) => assert e.kind is .DataTooLarge,
+        .Ok(_) => assert false,
+    }
+
+    // 5. max_map_size defeats map growth bomb
+    let eng_map: Engine = Engine.new()
+    eng_map.set_max_map_size(4u64)
+    match (try eng_map.eval("let m = #{ a: 1, b: 2, c: 3, d: 4, e: 5 }; m")) {
+        .Err(e) => assert e.kind is .DataTooLarge,
+        .Ok(_) => assert false,
+    }
+}
+
+test "stdlib blobs ranges bit-indexing introspection Ast merge and Dynamic helpers" {
+    let eng: Engine = Engine.new()
+
+    // Blobs
+    assert eng.eval("let b = blob(3, 65); b.push(66); [b.len(), b[-1], b.as_string()]")? == eng.eval("[4, 66, \"AAAB\"]")?
+    assert eng.eval("let b = \"hi\".to_blob(); b.reverse(); b.as_string()")? == Dynamic.String("ih")
+    assert eng.eval("let b = blob(2, 10); b[0] = 20; b.to_array()")? == eng.eval("[20, 10]")?
+
+    // Ranges & range methods
+    assert eng.eval("let r = 2..=6; [r.start(), r.end(), r.is_inclusive(), !r.is_exclusive(), r.len(), r.contains(6), !r.contains(7)]")? == eng.eval("[2, 6, true, true, 5, true, true]")?
+    assert eng.eval("let r = 5..2; [r.is_empty(), r.len()]")? == eng.eval("[true, 0]")?
+
+    // Bit indexing & radix formatting
+    assert eng.eval("let x = 0b1010; [x[0], x[1], x[2], x[3]]")? == eng.eval("[false, true, false, true]")?
+    assert eng.eval("[255.to_hex(), 8.to_octal(), 10.to_binary()]")? == eng.eval("[\"ff\", \"10\", \"1010\"]")?
+
+    // Introspection `is_def_var` / `is_def_fn`
+    assert eng.eval("fn helper(a, b) { a + b } let x = 1; [is_def_var(\"x\"), is_def_var(\"nope\"), is_def_fn(\"helper\", 2), is_def_fn(\"helper\", 1)]")? == eng.eval("[true, false, true, false]")?
+
+    // `Ast.merge_functions`
+    let lib_ast: Ast = eng.compile("fn square(n) { n * n }")?
+    let main_ast: Ast = eng.compile("square(7) - 7")?
+    main_ast.merge_functions(lib_ast)
+    assert main_ast.has_fn("square", 1u64)
+    assert eng.eval_ast(main_ast)? == Dynamic.Int(42i64)
+
+    // `Dynamic` typed accessors & `RhaiError.format`
+    assert Dynamic.int(7i64).as_int() == .Some(7i64)
+    assert Dynamic.float(1.5).as_float() == .Some(1.5)
+    assert Dynamic.bool(true).as_bool() == .Some(true)
+    assert Dynamic.string("ok").as_str() == .Some("ok")
+    let err: RhaiError = RhaiError.new(RhaiErrorKind.ParseError, "bad", 3u64, 5u64, 20u64)
+    assert err.format().contains("3:5")
+    assert eng.last_operations() > 0u64
+}

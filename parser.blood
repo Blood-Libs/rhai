@@ -1,0 +1,1132 @@
+/// Recursive-descent + Pratt precedence-climbing parser for Rhai scripts and expressions.
+/// Produces a reusable, arena-indexed `Ast` with exact Rhai operator precedence,
+/// right-associative `**`, switch guards/ranges, closures, optional chaining, and configurable
+/// `max_expr_depth` / `max_function_expr_depth` protection.
+namespace rhai
+
+/// Compile-time depth and literal-size limits used by `parse_script` and `parse_expression`.
+@derive(Copy, Eq, Show)
+pub struct ParseConfig {
+    pub max_expr_depth: u64 = 64u64,
+    pub max_function_expr_depth: u64 = 32u64,
+    pub max_string_size: u64 = 0u64,
+    pub expression_only: bool = false,
+}
+
+pub fn ParseConfig.default() -> ParseConfig {
+    ParseConfig {}
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv ast: Ast,
+    priv cfg: ParseConfig,
+    priv expr_depth: u64,
+    priv current_max_depth: u64,
+    priv loop_depth: u64,
+}
+
+priv fn Parser.new(move tokens: Vec<Token>, cfg: ParseConfig) -> Parser {
+    let ast: Ast = Ast.new()
+    ast.is_expression_only = cfg.expression_only
+    Parser {
+        tokens: move tokens,
+        pos: 0u64,
+        ast: move ast,
+        cfg,
+        expr_depth: 0u64,
+        current_max_depth: cfg.max_expr_depth,
+        loop_depth: 0u64,
+    }
+}
+
+priv fn Parser.peek_span(p: Parser) -> Span {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].span
+    } else if !p.tokens.is_empty() {
+        p.tokens[p.tokens.len() - 1u64].span
+    } else {
+        Span.zero()
+    }
+}
+
+priv fn Parser.at_eof(p: Parser) -> bool {
+    p.pos >= p.tokens.len() || (p.tokens[p.pos].kind is .Eof)
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        let tok: Token = p.tokens[p.pos].clone()
+        p.pos += 1u64
+        tok
+    } else {
+        Token { kind: TokenKind.Eof, span: p.peek_span() }
+    }
+}
+
+priv fn Parser.enter_depth(mut p: Parser, span: Span) fails { RhaiError } {
+    p.expr_depth += 1u64
+    if p.current_max_depth > 0u64 && p.expr_depth > p.current_max_depth {
+        fail RhaiError.at_span(
+            RhaiErrorKind.MaxDepthExceeded,
+            "expression nesting exceeds maximum depth (${p.current_max_depth})",
+            span,
+        )
+    }
+}
+
+priv fn Parser.leave_depth(mut p: Parser) {
+    if p.expr_depth > 0u64 {
+        p.expr_depth -= 1u64
+    }
+}
+
+priv fn Parser.expect_ident(mut p: Parser, ctx: str) -> str fails { RhaiError } {
+    let tok: Token = p.advance()
+    match tok.kind {
+        .Ident(s) => s.clone(),
+        _ => fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected identifier ${ctx}, found ${tok.kind}", tok.span),
+    }
+}
+
+priv fn Parser.expect_lparen(mut p: Parser) -> Span fails { RhaiError } {
+    let tok: Token = p.advance()
+    if tok.kind is .LParen {
+        tok.span
+    } else {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected '(', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_rparen(mut p: Parser) -> Span fails { RhaiError } {
+    let tok: Token = p.advance()
+    if tok.kind is .RParen {
+        tok.span
+    } else {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected ')', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_rbracket(mut p: Parser) -> Span fails { RhaiError } {
+    let tok: Token = p.advance()
+    if tok.kind is .RBracket {
+        tok.span
+    } else {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected ']', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_lbrace(mut p: Parser) -> Span fails { RhaiError } {
+    let tok: Token = p.advance()
+    if tok.kind is .LBrace {
+        tok.span
+    } else {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected '{', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_rbrace(mut p: Parser) -> Span fails { RhaiError } {
+    let tok: Token = p.advance()
+    if tok.kind is .RBrace {
+        tok.span
+    } else {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected '}', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_eq(mut p: Parser) fails { RhaiError } {
+    let tok: Token = p.advance()
+    if !(tok.kind is .Eq) {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected '=', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_colon(mut p: Parser) fails { RhaiError } {
+    let tok: Token = p.advance()
+    if !(tok.kind is .Colon) {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected ':', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_in(mut p: Parser) fails { RhaiError } {
+    let tok: Token = p.advance()
+    if !(tok.kind is .KwIn) {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected 'in', found ${tok.kind}", tok.span)
+    }
+}
+
+priv fn Parser.expect_fat_arrow(mut p: Parser) fails { RhaiError } {
+    let tok: Token = p.advance()
+    if !(tok.kind is .FatArrow) {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected '=>', found ${tok.kind}", tok.span)
+    }
+}
+
+/// Checks whether a token ends a statement or expression without starting a new expression.
+priv fn is_expr_terminator(k: TokenKind) -> bool {
+    k is .Semi | .RBrace | .RParen | .RBracket | .Comma | .Colon | .FatArrow | .InterpExprEnd | .Eof
+}
+
+/// Checks whether an expression ends in a `{ ... }` block (so a following `;` is optional).
+priv fn expr_is_block_like(a: Ast, id: u64) -> bool {
+    match a.exprs[id] {
+        .Block(_) | .If { .. } | .Switch { .. } | .While { .. } | .Loop { .. } | .For { .. } | .TryCatch { .. } => true,
+        _ => false,
+    }
+}
+
+/// Checks whether an expression is a valid assignment target (lvalue).
+priv fn is_assignable(a: Ast, id: u64) -> bool {
+    match a.exprs[id] {
+        .Var(_) | .This => true,
+        .Prop { target, optional, .. } => !optional && is_assignable(a, target),
+        .Index { target, optional, .. } => !optional && is_assignable(a, target),
+        .Slice { target, .. } => is_assignable(a, target),
+        _ => false,
+    }
+}
+
+/// Maps an assignment token to `AssignOp`, if any.
+priv fn match_assign_op(k: TokenKind) -> Option<AssignOp> {
+    match k {
+        .Eq => .Some(AssignOp.Assign),
+        .PlusEq => .Some(AssignOp.AddAssign),
+        .MinusEq => .Some(AssignOp.SubAssign),
+        .StarEq => .Some(AssignOp.MulAssign),
+        .SlashEq => .Some(AssignOp.DivAssign),
+        .PercentEq => .Some(AssignOp.ModAssign),
+        .PowerEq => .Some(AssignOp.PowAssign),
+        .AndEq => .Some(AssignOp.BitAndAssign),
+        .OrEq => .Some(AssignOp.BitOrAssign),
+        .CaretEq => .Some(AssignOp.BitXorAssign),
+        .ShlEq => .Some(AssignOp.ShlAssign),
+        .ShrEq => .Some(AssignOp.ShrAssign),
+        .NullCoalEq => .Some(AssignOp.NullCoalesceAssign),
+        _ => .None,
+    }
+}
+
+/// Exact Rhai binary operator precedence and associativity (from `rhaiscript/rhai`).
+/// Returns `(BinOp, precedence, is_right_assoc, tokens_to_consume)`.
+priv fn peek_binop(p: Parser) -> Option<(BinOp, u64, bool, u64)> {
+    if p.pos >= p.tokens.len() {
+        return .None
+    }
+    match p.tokens[p.pos].kind {
+        .OrOr => .Some((BinOp.LogOr, 30u64, false, 1u64)),
+        .Or => .Some((BinOp.BitOr, 30u64, false, 1u64)),
+        .Caret => .Some((BinOp.BitXor, 30u64, false, 1u64)),
+        .AndAnd => .Some((BinOp.LogAnd, 60u64, false, 1u64)),
+        .And => .Some((BinOp.BitAnd, 60u64, false, 1u64)),
+        .EqEq => .Some((BinOp.Eq, 90u64, false, 1u64)),
+        .NotEq => .Some((BinOp.Ne, 90u64, false, 1u64)),
+        .KwIn => .Some((BinOp.In, 110u64, false, 1u64)),
+        .Bang => {
+            if p.pos + 1u64 < p.tokens.len() && (p.tokens[p.pos + 1u64].kind is .KwIn) {
+                .Some((BinOp.NotIn, 110u64, false, 2u64))
+            } else {
+                .None
+            }
+        },
+        .Lt => .Some((BinOp.Lt, 130u64, false, 1u64)),
+        .Le => .Some((BinOp.Le, 130u64, false, 1u64)),
+        .Gt => .Some((BinOp.Gt, 130u64, false, 1u64)),
+        .Ge => .Some((BinOp.Ge, 130u64, false, 1u64)),
+        .DoubleQuestion => .Some((BinOp.NullCoalesce, 135u64, true, 1u64)),
+        .RangeExcl => .Some((BinOp.RangeExcl, 140u64, false, 1u64)),
+        .RangeIncl => .Some((BinOp.RangeIncl, 140u64, false, 1u64)),
+        .Plus => .Some((BinOp.Add, 150u64, false, 1u64)),
+        .Minus => .Some((BinOp.Sub, 150u64, false, 1u64)),
+        .Star => .Some((BinOp.Mul, 180u64, false, 1u64)),
+        .Slash => .Some((BinOp.Div, 180u64, false, 1u64)),
+        .Percent => .Some((BinOp.Mod, 180u64, false, 1u64)),
+        .Power => .Some((BinOp.Pow, 190u64, true, 1u64)),
+        .Shl => .Some((BinOp.Shl, 210u64, false, 1u64)),
+        .Shr => .Some((BinOp.Shr, 210u64, false, 1u64)),
+        _ => .None,
+    }
+}
+
+/// Parses a full Rhai script into a compiled `Ast`.
+pub fn parse_script(src: str, cfg: ParseConfig) -> Ast fails { RhaiError } {
+    let tokens: Vec<Token> = tokenize_with_limit(src, cfg.max_string_size)?
+    let p: Parser = Parser.new(move tokens, cfg)
+
+    if cfg.expression_only {
+        if p.at_eof() {
+            fail RhaiError.at_span(RhaiErrorKind.UnexpectedEof, "empty expression", p.peek_span())
+        }
+        let expr_id: u64 = parse_expr(mut p, 1u64)?
+        let sp: Span = p.ast.expr_span(expr_id)
+        if !p.at_eof() {
+            let tok: Token = p.advance()
+            fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "unexpected token after expression: ${tok.kind}", tok.span)
+        }
+        let sid: u64 = p.ast.push_stmt(Stmt.Expr { expr: expr_id, span: sp })
+        p.ast.root_stmts.push(sid)
+        return p.ast
+    }
+
+    while !p.at_eof() {
+        while !p.at_eof() && (p.tokens[p.pos].kind is .Semi) {
+            let _ = p.advance()
+        }
+        if p.at_eof() {
+            break
+        }
+        // Top-level function definition: `fn ...` or `private fn ...`
+        if p.tokens[p.pos].kind is .KwFn | .KwPrivate {
+            parse_fn_def(mut p)?
+        } else {
+            let sid: u64 = parse_stmt(mut p)?
+            p.ast.root_stmts.push(sid)
+        }
+    }
+    p.ast
+}
+
+/// Parses a top-level `fn` or `private fn` definition and registers it in `p.ast.functions`.
+priv fn parse_fn_def(mut p: Parser) fails { RhaiError } {
+    let start: Span = p.peek_span()
+    let is_private: bool = false
+    if p.tokens[p.pos].kind is .KwPrivate {
+        is_private = true
+        let _ = p.advance()
+    }
+    let kw: Token = p.advance()
+    if !(kw.kind is .KwFn) {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected 'fn' after 'private', found ${kw.kind}", kw.span)
+    }
+    let name: str = p.expect_ident("for function name")?
+    let _ = p.expect_lparen()?
+    let params: Vec<str> = Vec.new()
+    while !p.at_eof() && !(p.tokens[p.pos].kind is .RParen) {
+        let param: str = p.expect_ident("for function parameter")?
+        // Reject duplicate parameter names
+        for i in 0u64..params.len() {
+            if params[i] == param {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "duplicate parameter '${param}' in function '${name}'", p.peek_span())
+            }
+        }
+        params.push(move param)
+        if !p.at_eof() && (p.tokens[p.pos].kind is .Comma) {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect_rparen()?
+
+    let saved_max: u64 = p.current_max_depth
+    let saved_depth: u64 = p.expr_depth
+    let saved_loops: u64 = p.loop_depth
+    p.current_max_depth = p.cfg.max_function_expr_depth
+    p.expr_depth = 0u64
+    p.loop_depth = 0u64
+    let body_id: u64 = parse_block(mut p, false)?
+    p.current_max_depth = saved_max
+    p.expr_depth = saved_depth
+    p.loop_depth = saved_loops
+
+    let fdef: FnDef = FnDef {
+        name: name.clone(),
+        params: move params,
+        is_private,
+        body: body_id,
+        span: start,
+    }
+    // Overload by (name, arity); later definition with identical (name, arity) replaces earlier one
+    let replaced: bool = for i in 0u64..p.ast.functions.len() {
+        if p.ast.functions[i].name == fdef.name && p.ast.functions[i].params.len() == fdef.params.len() {
+            p.ast.functions[i] = fdef.clone()
+            break true
+        }
+    } else { false }
+    if !replaced {
+        p.ast.functions.push(move fdef)
+    }
+}
+
+/// Parses a single statement (`let`, `const`, assignment, or expression statement).
+priv fn parse_stmt(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.peek_span()
+
+    if p.tokens[p.pos].kind is .KwLet {
+        let _ = p.advance()
+        let name: str = p.expect_ident("after 'let'")?
+        let init: Option<u64> = if !p.at_eof() && (p.tokens[p.pos].kind is .Eq) {
+            let _ = p.advance()
+            .Some(parse_expr(mut p, 1u64)?)
+        } else {
+            .None
+        }
+        consume_stmt_sep(mut p, false)?
+        return p.ast.push_stmt(Stmt.Let { name: move name, init, is_const: false, span: start })
+    }
+
+    if p.tokens[p.pos].kind is .KwConst {
+        let _ = p.advance()
+        let name: str = p.expect_ident("after 'const'")?
+        p.expect_eq()?
+        let init_id: u64 = parse_expr(mut p, 1u64)?
+        consume_stmt_sep(mut p, false)?
+        return p.ast.push_stmt(Stmt.Let { name: move name, init: .Some(init_id), is_const: true, span: start })
+    }
+
+    let lhs: u64 = parse_expr(mut p, 1u64)?
+    if !p.at_eof() {
+        let aop: Option<AssignOp> = match_assign_op(p.tokens[p.pos].kind)
+        if aop is .Some(op) {
+            let op_span: Span = p.peek_span()
+            if !is_assignable(p.ast, lhs) {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "invalid assignment target", op_span)
+            }
+            let _ = p.advance()
+            let rhs: u64 = parse_expr(mut p, 1u64)?
+            consume_stmt_sep(mut p, false)?
+            return p.ast.push_stmt(Stmt.Assign { target: lhs, op, value: rhs, span: start })
+        }
+    }
+
+    let block_like: bool = expr_is_block_like(p.ast, lhs)
+    consume_stmt_sep(mut p, block_like)?
+    p.ast.push_stmt(Stmt.Expr { expr: lhs, span: start })
+}
+
+/// Consumes `;` between non-block statements; allows omission before `}`, `InterpExprEnd`, or `Eof`.
+priv fn consume_stmt_sep(mut p: Parser, block_like: bool) fails { RhaiError } {
+    if p.at_eof() {
+        return ()
+    }
+    if p.tokens[p.pos].kind is .Semi {
+        let _ = p.advance()
+        return ()
+    }
+    if p.tokens[p.pos].kind is .RBrace | .InterpExprEnd {
+        return ()
+    }
+    if block_like {
+        return ()
+    }
+    let tok: Token = p.tokens[p.pos].clone()
+    fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected ';' after statement, found ${tok.kind}", tok.span)
+}
+
+/// Parses a `{ ... }` block expression.
+priv fn parse_block(mut p: Parser, expr_only_branch: bool) -> u64 fails { RhaiError } {
+    let start: Span = p.expect_lbrace()?
+    p.enter_depth(start)?
+
+    if expr_only_branch {
+        // In `eval_expression` mode, `if`/`switch` branches must contain a single expression only.
+        if !p.at_eof() && (p.tokens[p.pos].kind is .RBrace) {
+            p.leave_depth()
+            fail RhaiError.at_span(RhaiErrorKind.ParseError, "empty block not allowed in expression-only mode", start)
+        }
+        let expr_id: u64 = parse_expr(mut p, 1u64)?
+        let _ = p.expect_rbrace()?
+        p.leave_depth()
+        return expr_id
+    }
+
+    let stmts: Vec<u64> = Vec.new()
+    while !p.at_eof() && !(p.tokens[p.pos].kind is .RBrace) {
+        while !p.at_eof() && (p.tokens[p.pos].kind is .Semi) {
+            let _ = p.advance()
+        }
+        if p.at_eof() || (p.tokens[p.pos].kind is .RBrace) {
+            break
+        }
+        let sid: u64 = parse_stmt(mut p)?
+        stmts.push(sid)
+    }
+    let _ = p.expect_rbrace()?
+    p.leave_depth()
+    p.ast.push_expr(Expr.Block(move stmts), start)
+}
+
+/// Parses a binary expression using Pratt precedence climbing with minimum precedence `min_prec`.
+priv fn parse_expr(mut p: Parser, min_prec: u64) -> u64 fails { RhaiError } {
+    let start: Span = p.peek_span()
+    p.enter_depth(start)?
+    let lhs: u64 = parse_unary(mut p)?
+
+    while true {
+        let bo: Option<(BinOp, u64, bool, u64)> = peek_binop(p)
+        match bo {
+            .None => break,
+            .Some(info) => {
+                let op: BinOp = info.0
+                let prec: u64 = info.1
+                let right_assoc: bool = info.2
+                let consume: u64 = info.3
+                if prec < min_prec {
+                    break
+                }
+                let op_span: Span = p.peek_span()
+                for _ in 0u64..consume {
+                    let _ = p.advance()
+                }
+                let next_min: u64 = if right_assoc { prec } else { prec + 1u64 }
+                let rhs: u64 = parse_expr(mut p, next_min)?
+                lhs = p.ast.push_expr(Expr.Binary { op, left: lhs, right: rhs }, op_span)
+            },
+        }
+    }
+
+    p.leave_depth()
+    lhs
+}
+
+/// Parses unary prefix operators (`-`, `+`, `!`) before postfix chains.
+priv fn parse_unary(mut p: Parser) -> u64 fails { RhaiError } {
+    if p.at_eof() {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedEof, "unexpected end of input while expecting expression", p.peek_span())
+    }
+    let start: Span = p.peek_span()
+    if p.tokens[p.pos].kind is .Minus {
+        let _ = p.advance()
+        // Fold `-literal` directly into a negative numeric literal so `(-2.0 ** -2.0)` = `0.25`
+        if !p.at_eof() {
+            match p.tokens[p.pos].kind {
+                .Int(n) => {
+                    let _ = p.advance()
+                    let neg_n: i64 = try { n.checked_neg()? } catch {
+                        std.Overflow { .. } => fail RhaiError.at_span(RhaiErrorKind.InvalidNumber, "integer negation overflow", start)
+                    }
+                    return p.ast.push_expr(Expr.Lit(Literal.Int(neg_n)), start)
+                },
+                .IntMinMag => {
+                    let _ = p.advance()
+                    return p.ast.push_expr(Expr.Lit(Literal.Int(std.i64.MIN)), start)
+                },
+                .Float(f) => {
+                    let _ = p.advance()
+                    return p.ast.push_expr(Expr.Lit(Literal.Float(-f)), start)
+                },
+                _ => {},
+            }
+        }
+        p.enter_depth(start)?
+        let inner: u64 = parse_unary(mut p)?
+        p.leave_depth()
+        return p.ast.push_expr(Expr.Unary { op: UnOp.Neg, expr: inner }, start)
+    }
+    if p.tokens[p.pos].kind is .Plus {
+        let _ = p.advance()
+        p.enter_depth(start)?
+        let inner: u64 = parse_unary(mut p)?
+        p.leave_depth()
+        return p.ast.push_expr(Expr.Unary { op: UnOp.Pos, expr: inner }, start)
+    }
+    if p.tokens[p.pos].kind is .Bang {
+        let _ = p.advance()
+        p.enter_depth(start)?
+        let inner: u64 = parse_unary(mut p)?
+        p.leave_depth()
+        return p.ast.push_expr(Expr.Unary { op: UnOp.Not, expr: inner }, start)
+    }
+    parse_postfix(mut p)?
+}
+
+/// Parses postfix chains: `.field`, `?.field`, `.method(...)`, `?.method(...)`, `[idx]`, `?[idx]`, `[a..b]`.
+priv fn parse_postfix(mut p: Parser) -> u64 fails { RhaiError } {
+    let lhs: u64 = parse_primary(mut p)?
+
+    while !p.at_eof() {
+        if p.tokens[p.pos].kind is .Dot | .Elvis {
+            let optional: bool = p.tokens[p.pos].kind is .Elvis
+            let op_span: Span = p.peek_span()
+            let _ = p.advance()
+            let name: str = parse_member_name(mut p)?
+            if !p.at_eof() && (p.tokens[p.pos].kind is .LParen) {
+                let args: Vec<u64> = parse_arg_list(mut p)?
+                lhs = p.ast.push_expr(Expr.MethodCall { target: lhs, name: move name, args: move args, optional }, op_span)
+            } else {
+                lhs = p.ast.push_expr(Expr.Prop { target: lhs, name: move name, optional }, op_span)
+            }
+        } else if p.tokens[p.pos].kind is .LBracket | .QuestionBracket {
+            let optional: bool = p.tokens[p.pos].kind is .QuestionBracket
+            let op_span: Span = p.peek_span()
+            let _ = p.advance()
+            lhs = parse_index_or_slice(mut p, lhs, optional, op_span)?
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+/// Accepts identifier or keyword-as-field name after `.` / `?.`.
+priv fn parse_member_name(mut p: Parser) -> str fails { RhaiError } {
+    let tok: Token = p.advance()
+    match tok.kind {
+        .Ident(s) => s.clone(),
+        .KwIn => "in",
+        .KwSwitch => "switch",
+        .KwFn => "fn",
+        .KwPrivate => "private",
+        _ => fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected property or method name after '.', found ${tok.kind}", tok.span),
+    }
+}
+
+/// Parses `[idx]`, `[start..end]`, `[..end]`, `[start..]`, `[..]`, `[..=]`, `[start..=end]`.
+priv fn parse_index_or_slice(mut p: Parser, target: u64, optional: bool, op_span: Span) -> u64 fails { RhaiError } {
+    // Open-start slice: `[..`, `[..=`, `[..end]`, `[..=end]`
+    if !p.at_eof() && (p.tokens[p.pos].kind is .RangeExcl | .RangeIncl) {
+        let inclusive: bool = p.tokens[p.pos].kind is .RangeIncl
+        let _ = p.advance()
+        let end_expr: Option<u64> = if !p.at_eof() && !(p.tokens[p.pos].kind is .RBracket) {
+            .Some(parse_expr(mut p, 1u64)?)
+        } else {
+            .None
+        }
+        let _ = p.expect_rbracket()?
+        return p.ast.push_expr(Expr.Slice { target, start: .None, end: end_expr, inclusive }, op_span)
+    }
+
+    // Parse first expression stopping before `..`/`..=` so we can detect `[start..]` vs `[start..end]`
+    let first: u64 = parse_expr(mut p, 141u64)?
+    if !p.at_eof() && (p.tokens[p.pos].kind is .RangeExcl | .RangeIncl) {
+        let inclusive: bool = p.tokens[p.pos].kind is .RangeIncl
+        let _ = p.advance()
+        let end_expr: Option<u64> = if !p.at_eof() && !(p.tokens[p.pos].kind is .RBracket) {
+            .Some(parse_expr(mut p, 1u64)?)
+        } else {
+            .None
+        }
+        let _ = p.expect_rbracket()?
+        return p.ast.push_expr(Expr.Slice { target, start: .Some(first), end: end_expr, inclusive }, op_span)
+    }
+
+    // Continue full binary expression if operators lower than 141 appear (e.g. `a[i ?? 0]`, `a[x == 1 ? ...]`)
+    let full_idx: u64 = continue_expr_from(mut p, first, 1u64)?
+    let _ = p.expect_rbracket()?
+    p.ast.push_expr(Expr.Index { target, index: full_idx, optional }, op_span)
+}
+
+/// Continues Pratt climbing from an already-parsed `lhs`.
+priv fn continue_expr_from(mut p: Parser, start_lhs: u64, min_prec: u64) -> u64 fails { RhaiError } {
+    let lhs: u64 = start_lhs
+    while true {
+        let bo: Option<(BinOp, u64, bool, u64)> = peek_binop(p)
+        match bo {
+            .None => break,
+            .Some(info) => {
+                let op: BinOp = info.0
+                let prec: u64 = info.1
+                let right_assoc: bool = info.2
+                let consume: u64 = info.3
+                if prec < min_prec {
+                    break
+                }
+                let op_span: Span = p.peek_span()
+                for _ in 0u64..consume {
+                    let _ = p.advance()
+                }
+                let next_min: u64 = if right_assoc { prec } else { prec + 1u64 }
+                let rhs: u64 = parse_expr(mut p, next_min)?
+                lhs = p.ast.push_expr(Expr.Binary { op, left: lhs, right: rhs }, op_span)
+            },
+        }
+    }
+    lhs
+}
+
+/// Parses a comma-separated parenthesized argument list `(a, b, )`.
+priv fn parse_arg_list(mut p: Parser) -> Vec<u64> fails { RhaiError } {
+    let _ = p.expect_lparen()?
+    let args: Vec<u64> = Vec.new()
+    while !p.at_eof() && !(p.tokens[p.pos].kind is .RParen) {
+        let arg: u64 = parse_expr(mut p, 1u64)?
+        args.push(arg)
+        if !p.at_eof() && (p.tokens[p.pos].kind is .Comma) {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect_rparen()?
+    args
+}
+
+/// Parses a primary expression.
+priv fn parse_primary(mut p: Parser) -> u64 fails { RhaiError } {
+    if p.at_eof() {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedEof, "unexpected end of input", p.peek_span())
+    }
+    let tok: Token = p.tokens[p.pos].clone()
+    let start: Span = tok.span
+
+    match tok.kind {
+        .Int(n) => {
+            let _ = p.advance()
+            p.ast.push_expr(Expr.Lit(Literal.Int(n)), start)
+        },
+        .IntMinMag => fail RhaiError.at_span(RhaiErrorKind.InvalidNumber, "integer literal overflow: 9223372036854775808", start),
+        .Float(f) => {
+            let _ = p.advance()
+            p.ast.push_expr(Expr.Lit(Literal.Float(f)), start)
+        },
+        .Char(c) => {
+            let _ = p.advance()
+            p.ast.push_expr(Expr.Lit(Literal.Char(c)), start)
+        },
+        .Str(s) => {
+            let _ = p.advance()
+            p.ast.push_expr(Expr.Lit(Literal.Str(s.clone())), start)
+        },
+        .KwTrue => {
+            let _ = p.advance()
+            p.ast.push_expr(Expr.Lit(Literal.Bool(true)), start)
+        },
+        .KwFalse => {
+            let _ = p.advance()
+            p.ast.push_expr(Expr.Lit(Literal.Bool(false)), start)
+        },
+        .KwThis => {
+            let _ = p.advance()
+            p.ast.push_expr(Expr.This, start)
+        },
+        .InterpStart => parse_interp_string(mut p)?,
+        .LParen => {
+            let lp_span: Span = p.advance().span
+            if !p.at_eof() && (p.tokens[p.pos].kind is .RParen) {
+                let rp_span: Span = p.advance().span
+                if rp_span.byte_offset != lp_span.byte_offset + 1u64 {
+                    fail RhaiError.at_span(RhaiErrorKind.ParseError, "spaces are not allowed inside unit literal '()'", lp_span)
+                }
+                return p.ast.push_expr(Expr.Lit(Literal.Unit), lp_span)
+            }
+            let inner: u64 = parse_expr(mut p, 1u64)?
+            let _ = p.expect_rparen()?
+            inner
+        },
+        .LBracket => parse_array_literal(mut p)?,
+        .MapStart => parse_map_literal(mut p)?,
+        .LBrace => {
+            if p.cfg.expression_only {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "block expressions are not allowed in expression-only mode", start)
+            }
+            parse_block(mut p, false)?
+        },
+        .KwIf => parse_if_expr(mut p)?,
+        .KwSwitch => parse_switch_expr(mut p)?,
+        .KwWhile => {
+            if p.cfg.expression_only {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "'while' is not allowed in expression-only mode", start)
+            }
+            parse_while_expr(mut p)?
+        },
+        .KwDo => {
+            if p.cfg.expression_only {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "'do' is not allowed in expression-only mode", start)
+            }
+            parse_do_expr(mut p)?
+        },
+        .KwLoop => {
+            if p.cfg.expression_only {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "'loop' is not allowed in expression-only mode", start)
+            }
+            parse_loop_expr(mut p)?
+        },
+        .KwFor => {
+            if p.cfg.expression_only {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "'for' is not allowed in expression-only mode", start)
+            }
+            parse_for_expr(mut p)?
+        },
+        .KwTry => {
+            if p.cfg.expression_only {
+                fail RhaiError.at_span(RhaiErrorKind.ParseError, "'try' is not allowed in expression-only mode", start)
+            }
+            parse_try_expr(mut p)?
+        },
+        .KwBreak => parse_break_expr(mut p)?,
+        .KwContinue => {
+            let _ = p.advance()
+            if p.loop_depth == 0u64 {
+                fail RhaiError.at_span(RhaiErrorKind.LoopBreakOutsideLoop, "'continue' is only valid inside a loop", start)
+            }
+            p.ast.push_expr(Expr.Continue, start)
+        },
+        .KwReturn => parse_return_expr(mut p)?,
+        .KwThrow => parse_throw_expr(mut p)?,
+        .OrOr | .Or => parse_closure(mut p)?,
+        .Ident(name) => {
+            let _ = p.advance()
+            if !p.at_eof() && (p.tokens[p.pos].kind is .LParen) {
+                if p.cfg.expression_only && name == "eval" {
+                    fail RhaiError.at_span(RhaiErrorKind.ParseError, "'eval' is not allowed in expression-only mode", start)
+                }
+                let args: Vec<u64> = parse_arg_list(mut p)?
+                p.ast.push_expr(Expr.Call { name: name.clone(), args: move args }, start)
+            } else {
+                p.ast.push_expr(Expr.Var(name.clone()), start)
+            }
+        },
+        _ => fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "unexpected token ${tok.kind}", start),
+    }
+}
+
+/// Parses an interpolated template string token stream into `Expr.InterpString`.
+priv fn parse_interp_string(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // InterpStart
+    let parts: Vec<u64> = Vec.new()
+    while !p.at_eof() {
+        let tok: Token = p.tokens[p.pos].clone()
+        match tok.kind {
+            .InterpEnd => {
+                let _ = p.advance()
+                return p.ast.push_expr(Expr.InterpString(move parts), start)
+            },
+            .InterpText(s) => {
+                let _ = p.advance()
+                let lid: u64 = p.ast.push_expr(Expr.Lit(Literal.Str(s.clone())), tok.span)
+                parts.push(lid)
+            },
+            .InterpExprStart => {
+                let esp: Span = p.advance().span
+                if !p.at_eof() && (p.tokens[p.pos].kind is .InterpExprEnd) {
+                    let _ = p.advance()
+                    let uid: u64 = p.ast.push_expr(Expr.Lit(Literal.Unit), esp)
+                    parts.push(uid)
+                } else {
+                    // Allow statements/blocks inside `${ ... }` just like Rhai
+                    let stmts: Vec<u64> = Vec.new()
+                    while !p.at_eof() && !(p.tokens[p.pos].kind is .InterpExprEnd) {
+                        while !p.at_eof() && (p.tokens[p.pos].kind is .Semi) {
+                            let _ = p.advance()
+                        }
+                        if p.at_eof() || (p.tokens[p.pos].kind is .InterpExprEnd) {
+                            break
+                        }
+                        let sid: u64 = parse_stmt(mut p)?
+                        stmts.push(sid)
+                    }
+                    let end_tok: Token = p.advance()
+                    if !(end_tok.kind is .InterpExprEnd) {
+                        fail RhaiError.at_span(RhaiErrorKind.UnterminatedString, "unterminated '$${...}' interpolation", esp)
+                    }
+                    if stmts.len() == 1u64 {
+                        match p.ast.stmts[stmts[0]] {
+                            .Expr { expr, .. } => parts.push(expr),
+                            _ => {
+                                let bid: u64 = p.ast.push_expr(Expr.Block(move stmts), esp)
+                                parts.push(bid)
+                            },
+                        }
+                    } else {
+                        let bid: u64 = p.ast.push_expr(Expr.Block(move stmts), esp)
+                        parts.push(bid)
+                    }
+                }
+            },
+            _ => fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "unexpected token inside interpolated string: ${tok.kind}", tok.span),
+        }
+    }
+    fail RhaiError.at_span(RhaiErrorKind.UnterminatedString, "unterminated interpolated string", start)
+}
+
+priv fn parse_array_literal(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // '['
+    let items: Vec<u64> = Vec.new()
+    while !p.at_eof() && !(p.tokens[p.pos].kind is .RBracket) {
+        let item: u64 = parse_expr(mut p, 1u64)?
+        items.push(item)
+        if !p.at_eof() && (p.tokens[p.pos].kind is .Comma) {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect_rbracket()?
+    p.ast.push_expr(Expr.Array(move items), start)
+}
+
+priv fn parse_map_literal(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // '#{'
+    let entries: Vec<(str, u64)> = Vec.new()
+    while !p.at_eof() && !(p.tokens[p.pos].kind is .RBrace) {
+        let key_tok: Token = p.advance()
+        let key: str = match key_tok.kind {
+            .Ident(s) => s.clone(),
+            .Str(s) => s.clone(),
+            .KwIn => "in",
+            .KwFn => "fn",
+            .KwSwitch => "switch",
+            .KwPrivate => "private",
+            .KwTrue => "true",
+            .KwFalse => "false",
+            .KwIf => "if",
+            .KwElse => "else",
+            .KwFor => "for",
+            .KwWhile => "while",
+            .KwLoop => "loop",
+            .KwDo => "do",
+            .KwUntil => "until",
+            .KwTry => "try",
+            .KwCatch => "catch",
+            .KwLet => "let",
+            .KwConst => "const",
+            .KwReturn => "return",
+            .KwBreak => "break",
+            .KwContinue => "continue",
+            .KwThrow => "throw",
+            .KwThis => "this",
+            _ => fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected map key, found ${key_tok.kind}", key_tok.span),
+        }
+        p.expect_colon()?
+        let val: u64 = parse_expr(mut p, 1u64)?
+        entries.push((move key, val))
+        if !p.at_eof() && (p.tokens[p.pos].kind is .Comma) {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect_rbrace()?
+    p.ast.push_expr(Expr.Map(move entries), start)
+}
+
+priv fn parse_if_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'if'
+    let cond: u64 = parse_expr(mut p, 1u64)?
+    let then_branch: u64 = parse_block(mut p, p.cfg.expression_only)?
+    let else_branch: Option<u64> = if !p.at_eof() && (p.tokens[p.pos].kind is .KwElse) {
+        let _ = p.advance()
+        if !p.at_eof() && (p.tokens[p.pos].kind is .KwIf) {
+            .Some(parse_if_expr(mut p)?)
+        } else {
+            .Some(parse_block(mut p, p.cfg.expression_only)?)
+        }
+    } else {
+        .None
+    }
+    p.ast.push_expr(Expr.If { cond, then_branch, else_branch }, start)
+}
+
+priv fn parse_switch_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'switch'
+    let target: u64 = parse_expr(mut p, 1u64)?
+    let _ = p.expect_lbrace()?
+    let arms: Vec<SwitchArm> = Vec.new()
+    let saw_wildcard: bool = false
+
+    while !p.at_eof() && !(p.tokens[p.pos].kind is .RBrace) {
+        let arm_span: Span = p.peek_span()
+        if saw_wildcard {
+            fail RhaiError.at_span(RhaiErrorKind.WrongSwitchDefault, "default '_' switch arm must be last", arm_span)
+        }
+        let pats: Vec<SwitchPat> = Vec.new()
+        let arm_is_wildcard: bool = false
+
+        while true {
+            let pspan: Span = p.peek_span()
+            let is_wc: bool = match p.tokens[p.pos].kind {
+                .Ident(s) => s == "_",
+                _ => false,
+            }
+            if is_wc {
+                let _ = p.advance()
+                if !pats.is_empty() {
+                    fail RhaiError.at_span(RhaiErrorKind.WrongSwitchDefault, "wildcard '_' cannot be combined with other patterns", pspan)
+                }
+                pats.push(SwitchPat.Wildcard)
+                arm_is_wildcard = true
+                saw_wildcard = true
+                break
+            }
+            // Parse pattern at precedence 31 so `|` separates alternatives rather than bitwise-OR
+            let pat_id: u64 = parse_expr(mut p, 31u64)?
+            pats.push(SwitchPat.Expr(pat_id))
+            if !p.at_eof() && (p.tokens[p.pos].kind is .Or) {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+
+        let guard: Option<u64> = if !p.at_eof() && (p.tokens[p.pos].kind is .KwIf) {
+            let gspan: Span = p.advance().span
+            if arm_is_wildcard {
+                fail RhaiError.at_span(RhaiErrorKind.WrongSwitchCondition, "default '_' switch arm cannot have an 'if' guard", gspan)
+            }
+            .Some(parse_expr(mut p, 1u64)?)
+        } else {
+            .None
+        }
+
+        p.expect_fat_arrow()?
+        let body: u64 = if !p.at_eof() && (p.tokens[p.pos].kind is .LBrace) {
+            parse_block(mut p, p.cfg.expression_only)?
+        } else {
+            parse_expr(mut p, 1u64)?
+        }
+        let body_is_block: bool = expr_is_block_like(p.ast, body)
+        arms.push(SwitchArm { patterns: move pats, guard, body, span: arm_span })
+
+        if !p.at_eof() && (p.tokens[p.pos].kind is .Comma) {
+            let _ = p.advance()
+        } else if !p.at_eof() && !(p.tokens[p.pos].kind is .RBrace) && !body_is_block {
+            let tok: Token = p.tokens[p.pos].clone()
+            fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected ',' or '}' after switch arm, found ${tok.kind}", tok.span)
+        }
+    }
+
+    let _ = p.expect_rbrace()?
+    p.ast.push_expr(Expr.Switch { target, arms: move arms }, start)
+}
+
+priv fn parse_while_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'while'
+    let cond: u64 = parse_expr(mut p, 1u64)?
+    p.loop_depth += 1u64
+    let body: u64 = parse_block(mut p, false)?
+    p.loop_depth -= 1u64
+    p.ast.push_expr(Expr.While { cond, body }, start)
+}
+
+priv fn parse_do_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'do'
+    p.loop_depth += 1u64
+    let body: u64 = parse_block(mut p, false)?
+    p.loop_depth -= 1u64
+    let kw: Token = p.advance()
+    let is_until: bool = match kw.kind {
+        .KwWhile => false,
+        .KwUntil => true,
+        _ => fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected 'while' or 'until' after 'do' block, found ${kw.kind}", kw.span),
+    }
+    let cond: u64 = parse_expr(mut p, 1u64)?
+    p.ast.push_expr(Expr.DoWhile { body, cond, is_until }, start)
+}
+
+priv fn parse_loop_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'loop'
+    p.loop_depth += 1u64
+    let body: u64 = parse_block(mut p, false)?
+    p.loop_depth -= 1u64
+    p.ast.push_expr(Expr.Loop { body }, start)
+}
+
+priv fn parse_for_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'for'
+    let item_name: str = ""
+    let index_name: Option<str> = .None
+    if !p.at_eof() && (p.tokens[p.pos].kind is .LParen) {
+        let _ = p.advance()
+        item_name = p.expect_ident("for loop item")?
+        let comma: Token = p.advance()
+        if !(comma.kind is .Comma) {
+            fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected ',' in 'for (item, idx)'", comma.span)
+        }
+        let idx: str = p.expect_ident("for loop index")?
+        index_name = .Some(move idx)
+        let _ = p.expect_rparen()?
+    } else {
+        item_name = p.expect_ident("for loop variable")?
+    }
+    p.expect_in()?
+    let iter: u64 = parse_expr(mut p, 1u64)?
+    p.loop_depth += 1u64
+    let body: u64 = parse_block(mut p, false)?
+    p.loop_depth -= 1u64
+    p.ast.push_expr(Expr.For { item_name: move item_name, index_name: move index_name, iter, body }, start)
+}
+
+priv fn parse_try_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'try'
+    let try_body: u64 = parse_block(mut p, false)?
+    let ckw: Token = p.advance()
+    if !(ckw.kind is .KwCatch) {
+        fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected 'catch' after 'try' block, found ${ckw.kind}", ckw.span)
+    }
+    let err_var: Option<str> = if !p.at_eof() && (p.tokens[p.pos].kind is .LParen) {
+        let _ = p.advance()
+        let v: str = p.expect_ident("for catch variable")?
+        let _ = p.expect_rparen()?
+        .Some(move v)
+    } else {
+        .None
+    }
+    let catch_body: u64 = parse_block(mut p, false)?
+    p.ast.push_expr(Expr.TryCatch { try_body, err_var: move err_var, catch_body }, start)
+}
+
+priv fn parse_break_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'break'
+    if p.loop_depth == 0u64 {
+        fail RhaiError.at_span(RhaiErrorKind.LoopBreakOutsideLoop, "'break' is only valid inside a loop", start)
+    }
+    let val: Option<u64> = if !p.at_eof() && !is_expr_terminator(p.tokens[p.pos].kind) {
+        .Some(parse_expr(mut p, 1u64)?)
+    } else {
+        .None
+    }
+    p.ast.push_expr(Expr.Break(val), start)
+}
+
+priv fn parse_return_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'return'
+    let val: Option<u64> = if !p.at_eof() && !is_expr_terminator(p.tokens[p.pos].kind) {
+        .Some(parse_expr(mut p, 1u64)?)
+    } else {
+        .None
+    }
+    p.ast.push_expr(Expr.Return(val), start)
+}
+
+priv fn parse_throw_expr(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.advance().span // 'throw'
+    let val: Option<u64> = if !p.at_eof() && !is_expr_terminator(p.tokens[p.pos].kind) {
+        .Some(parse_expr(mut p, 1u64)?)
+    } else {
+        .None
+    }
+    p.ast.push_expr(Expr.Throw(val), start)
+}
+
+priv fn parse_closure(mut p: Parser) -> u64 fails { RhaiError } {
+    let start: Span = p.peek_span()
+    let params: Vec<str> = Vec.new()
+    if p.tokens[p.pos].kind is .OrOr {
+        let _ = p.advance()
+    } else {
+        let _ = p.advance() // '|'
+        while !p.at_eof() && !(p.tokens[p.pos].kind is .Or) {
+            let param: str = p.expect_ident("for closure parameter")?
+            for i in 0u64..params.len() {
+                if params[i] == param {
+                    fail RhaiError.at_span(RhaiErrorKind.ParseError, "duplicate closure parameter '${param}'", p.peek_span())
+                }
+            }
+            params.push(move param)
+            if !p.at_eof() && (p.tokens[p.pos].kind is .Comma) {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        let closing: Token = p.advance()
+        if !(closing.kind is .Or) {
+            fail RhaiError.at_span(RhaiErrorKind.UnexpectedToken, "expected '|' to close closure parameters, found ${closing.kind}", closing.span)
+        }
+    }
+
+    // Closures reset loop depth (`break` inside a closure inside a loop is illegal)
+    let saved_loops: u64 = p.loop_depth
+    p.loop_depth = 0u64
+    let body: u64 = if !p.at_eof() && (p.tokens[p.pos].kind is .LBrace) {
+        if p.cfg.expression_only {
+            p.loop_depth = saved_loops
+            fail RhaiError.at_span(RhaiErrorKind.ParseError, "block closures are not allowed in expression-only mode", start)
+        }
+        parse_block(mut p, false)?
+    } else {
+        parse_expr(mut p, 1u64)?
+    }
+    p.loop_depth = saved_loops
+    p.ast.push_expr(Expr.Closure { params: move params, body }, start)
+}

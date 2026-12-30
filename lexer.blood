@@ -1,0 +1,967 @@
+/// Zero-copy byte-slice (`[u8]`) lexer for Rhai scripts.
+/// Supports line & nested block comments (`/* /* */ */`), strings with full escapes & line
+/// continuations, raw strings (`#"..."#`), interpolated template strings (`` `Hi ${name}!` ``
+/// with arbitrary nested braces and nested templates), chars, dec/hex/oct/bin/float numbers
+/// with `_` separators, and exact 1-based line/column + byte-offset tracking.
+namespace rhai
+
+/// Lexical token kinds emitted by `tokenize`.
+@derive(Eq, Show)
+pub enum TokenKind {
+    // Literals & identifiers
+    Int(i64),
+    /// Exact decimal magnitude `9223372036854775808` (`-i64::MIN`); valid only when immediately negated.
+    IntMinMag,
+    Float(f64),
+    Char(u32),
+    Str(str),
+    Ident(str),
+
+    // String interpolation framing
+    InterpStart,
+    InterpText(str),
+    InterpExprStart,
+    InterpExprEnd,
+    InterpEnd,
+
+    // Keywords
+    KwLet,
+    KwConst,
+    KwFn,
+    KwPrivate,
+    KwIf,
+    KwElse,
+    KwSwitch,
+    KwWhile,
+    KwDo,
+    KwUntil,
+    KwLoop,
+    KwFor,
+    KwIn,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwThrow,
+    KwTry,
+    KwCatch,
+    KwTrue,
+    KwFalse,
+    KwThis,
+
+    // Punctuation & delimiters
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    MapStart,       // #{
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    Elvis,          // ?.
+    QuestionBracket,// ?[
+    FatArrow,       // =>
+
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Power,          // **
+    Eq,             // =
+    EqEq,           // ==
+    NotEq,          // !=
+    Lt,             // <
+    Le,             // <=
+    Gt,             // >
+    Ge,             // >=
+    Bang,           // !
+    And,            // &
+    AndAnd,         // &&
+    Or,             // |
+    OrOr,           // ||
+    Caret,          // ^
+    Shl,            // <<
+    Shr,            // >>
+    DoubleQuestion, // ??
+    RangeExcl,      // ..
+    RangeIncl,      // ..=
+
+    // Compound assignment operators
+    PlusEq,         // +=
+    MinusEq,        // -=
+    StarEq,         // *=
+    SlashEq,        // /=
+    PercentEq,      // %=
+    PowerEq,        // **=
+    AndEq,          // &=
+    OrEq,           // |=
+    CaretEq,        // ^=
+    ShlEq,          // <<=
+    ShrEq,          // >>=
+    NullCoalEq,     // ??=
+
+    Eof,
+}
+
+/// A single token with its source `Span`.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// Stateful byte-slice scanner over UTF-8 source bytes.
+priv struct Lexer {
+    priv pos: u64,
+    priv line: u64,
+    priv col: u64,
+    priv max_string_size: u64,
+    /// Stack of open `{` brace depths for active `${ ... }` template interpolations.
+    priv interp_stack: Vec<u64>,
+}
+
+priv fn Lexer.new(max_string_size: u64) -> Lexer {
+    Lexer {
+        pos: 0u64,
+        line: 1u64,
+        col: 1u64,
+        max_string_size,
+        interp_stack: Vec.new(),
+    }
+}
+
+priv fn Lexer.span(lx: Lexer) -> Span {
+    Span { line: lx.line, col: lx.col, byte_offset: lx.pos }
+}
+
+priv fn Lexer.peek(lx: Lexer, src: [u8]) -> u8 {
+    if lx.pos < src.len { src[lx.pos] } else { 0u8 }
+}
+
+priv fn Lexer.peek_at(lx: Lexer, src: [u8], delta: u64) -> u8 {
+    let idx: u64 = lx.pos + delta
+    if idx < src.len { src[idx] } else { 0u8 }
+}
+
+priv fn Lexer.advance_byte(mut lx: Lexer, src: [u8]) -> u8 {
+    if lx.pos >= src.len {
+        return 0u8
+    }
+    let b: u8 = src[lx.pos]
+    lx.pos += 1u64
+    if b == '\n' {
+        lx.line += 1u64
+        lx.col = 1u64
+    } else if (b & 0xC0u8) != 0x80u8 {
+        lx.col += 1u64
+    }
+    b
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b >= 128u8
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128u8
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn is_valid_scalar(cp: u32) -> bool {
+    cp < 0x11_0000u32 && (cp < 0xD800u32 || cp > 0xDFFFu32)
+}
+
+priv fn check_str_size(lx: Lexer, len: u64, start: Span) fails { RhaiError } {
+    if lx.max_string_size > 0u64 && len > lx.max_string_size {
+        fail RhaiError.at_span(
+            RhaiErrorKind.DataTooLarge,
+            "string literal exceeds max_string_size (${lx.max_string_size})",
+            start,
+        )
+    }
+}
+
+/// Skips whitespace and `//` or nested `/* ... */` comments.
+priv fn skip_ws_and_comments(mut lx: Lexer, src: [u8]) fails { RhaiError } {
+    // Optional Unix shebang on line 1 byte 0
+    if lx.pos == 0u64 && src.len >= 2u64 && src[0] == '#' && src[1] == '!' {
+        while lx.pos < src.len && src[lx.pos] != '\n' {
+            let _ = lx.advance_byte(src)
+        }
+    }
+
+    while lx.pos < src.len {
+        let b: u8 = src[lx.pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 {
+            let _ = lx.advance_byte(src)
+        } else if b == '/' && lx.peek_at(src, 1u64) == '/' {
+            let _ = lx.advance_byte(src)
+            let _ = lx.advance_byte(src)
+            while lx.pos < src.len && src[lx.pos] != '\n' {
+                let _ = lx.advance_byte(src)
+            }
+        } else if b == '/' && lx.peek_at(src, 1u64) == '*' {
+            let start: Span = lx.span()
+            let _ = lx.advance_byte(src)
+            let _ = lx.advance_byte(src)
+            let depth: u64 = 1u64
+            while lx.pos < src.len && depth > 0u64 {
+                if src[lx.pos] == '/' && lx.peek_at(src, 1u64) == '*' {
+                    let _ = lx.advance_byte(src)
+                    let _ = lx.advance_byte(src)
+                    depth += 1u64
+                } else if src[lx.pos] == '*' && lx.peek_at(src, 1u64) == '/' {
+                    let _ = lx.advance_byte(src)
+                    let _ = lx.advance_byte(src)
+                    depth -= 1u64
+                } else {
+                    let _ = lx.advance_byte(src)
+                }
+            }
+            if depth > 0u64 {
+                fail RhaiError.at_span(RhaiErrorKind.UnterminatedComment, "unterminated block comment", start)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Parses `\xHH`, `\uHHHH`, `\UHHHHHHHH` fixed-width hex escapes after the tag char.
+priv fn lex_hex_escape(mut lx: Lexer, src: [u8], digits: u64, esc_span: Span) -> u32 fails { RhaiError } {
+    let val: u32 = 0u32
+    for _ in 0u64..digits {
+        if lx.pos >= src.len {
+            fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "incomplete hex escape", esc_span)
+        }
+        let b: u8 = lx.advance_byte(src)
+        match hex_val(b) {
+            .Some(d) => { val = (val << 4u32) | d },
+            .None => fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "invalid hex digit in escape", esc_span),
+        }
+    }
+    if !is_valid_scalar(val) {
+        fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "invalid Unicode scalar value", esc_span)
+    }
+    val
+}
+
+/// Parses one escape sequence after the leading `\`. Returns `.None` for line continuations.
+priv fn lex_escape(mut lx: Lexer, src: [u8], allow_line_cont: bool, esc_span: Span) -> Option<u32> fails { RhaiError } {
+    if lx.pos >= src.len {
+        fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "unterminated escape sequence", esc_span)
+    }
+    let b: u8 = lx.advance_byte(src)
+    if b == 'n' {
+        .Some(10u32)
+    } else if b == 'r' {
+        .Some(13u32)
+    } else if b == 't' {
+        .Some(9u32)
+    } else if b == '\\' {
+        .Some(92u32)
+    } else if b == '"' {
+        .Some(34u32)
+    } else if b == '\'' {
+        .Some(39u32)
+    } else if b == '0' {
+        .Some(0u32)
+    } else if b == 'x' {
+        .Some(lex_hex_escape(mut lx, src, 2u64, esc_span)?)
+    } else if b == 'u' {
+        if lx.pos < src.len && src[lx.pos] == '{' {
+            let _ = lx.advance_byte(src)
+            let val: u32 = 0u32
+            let count: u64 = 0u64
+            while lx.pos < src.len && src[lx.pos] != '}' {
+                let hb: u8 = lx.advance_byte(src)
+                match hex_val(hb) {
+                    .Some(d) => {
+                        if count >= 6u64 {
+                            fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "unicode escape too long", esc_span)
+                        }
+                        val = (val << 4u32) | d
+                        count += 1u64
+                    },
+                    .None => fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "invalid hex digit in \\u{...}", esc_span),
+                }
+            }
+            if lx.pos >= src.len || src[lx.pos] != '}' || count == 0u64 {
+                fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "unterminated \\u{...} escape", esc_span)
+            }
+            let _ = lx.advance_byte(src)
+            if !is_valid_scalar(val) {
+                fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "invalid Unicode scalar value", esc_span)
+            }
+            .Some(val)
+        } else {
+            .Some(lex_hex_escape(mut lx, src, 4u64, esc_span)?)
+        }
+    } else if b == 'U' {
+        .Some(lex_hex_escape(mut lx, src, 8u64, esc_span)?)
+    } else if allow_line_cont && (b == '\n' || (b == '\r' && lx.peek(src) == '\n')) {
+        if b == '\r' {
+            let _ = lx.advance_byte(src)
+        }
+        // Skip indentation on continuation line up to first non-space/tab
+        while lx.pos < src.len && (src[lx.pos] == ' ' || src[lx.pos] == '\t') {
+            let _ = lx.advance_byte(src)
+        }
+        .None
+    } else {
+        fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "unknown escape sequence", esc_span)
+    }
+}
+
+/// Scans a double-quoted Rhai string `"..."` (supports `""` doubled quote, escapes, and line continuations).
+priv fn lex_string(mut lx: Lexer, src: [u8], start: Span) -> Token fails { RhaiError } {
+    let _ = lx.advance_byte(src) // consume opening '"'
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while lx.pos < src.len {
+        let b: u8 = src[lx.pos]
+        if b == '"' {
+            let _ = lx.advance_byte(src)
+            // Doubled quote `""` inside a string inserts a literal `"` (Rhai convention)
+            if lx.pos < src.len && src[lx.pos] == '"' {
+                let _ = lx.advance_byte(src)
+                out.push_byte('"')
+                check_str_size(lx, out.len(), start)?
+            } else {
+                let s: str = try { out.to_str()? } catch {
+                    std.Malformed { at } => fail RhaiError.at_span(RhaiErrorKind.LexError, "invalid UTF-8 in string at byte ${at}", start)
+                }
+                check_str_size(lx, s.len(), start)?
+                return Token { kind: TokenKind.Str(move s), span: start }
+            }
+        } else if b == '\\' {
+            let esc_span: Span = lx.span()
+            let _ = lx.advance_byte(src)
+            let decoded: Option<u32> = lex_escape(mut lx, src, true, esc_span)?
+            if decoded is .Some(cp) {
+                let _ = out.push_scalar(cp)
+                check_str_size(lx, out.len(), start)?
+            }
+        } else if b == '\r' && lx.peek_at(src, 1u64) == '\n' {
+            let _ = lx.advance_byte(src)
+            let _ = lx.advance_byte(src)
+            out.push_byte('\n')
+            check_str_size(lx, out.len(), start)?
+        } else {
+            let ch: u8 = lx.advance_byte(src)
+            out.push_byte(ch)
+            check_str_size(lx, out.len(), start)?
+        }
+    }
+    fail RhaiError.at_span(RhaiErrorKind.UnterminatedString, "unterminated string literal", start)
+}
+
+/// Scans a raw string literal `#"..."#`, `##"..."##`, etc.
+priv fn lex_raw_string(mut lx: Lexer, src: [u8], hashes: u64, start: Span) -> Token fails { RhaiError } {
+    // Consume `hashes` '#' chars plus opening '"'
+    for _ in 0u64..hashes {
+        let _ = lx.advance_byte(src)
+    }
+    let _ = lx.advance_byte(src) // '"'
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while lx.pos < src.len {
+        let b: u8 = src[lx.pos]
+        if b == '"' {
+            // Check if followed by `hashes` '#' characters
+            let matched: bool = for k in 1u64..(hashes + 1u64) {
+                if lx.peek_at(src, k) != '#' {
+                    break false
+                }
+            } else { true }
+            if matched {
+                let _ = lx.advance_byte(src) // '"'
+                for _ in 0u64..hashes {
+                    let _ = lx.advance_byte(src)
+                }
+                let s: str = try { out.to_str()? } catch {
+                    std.Malformed { at } => fail RhaiError.at_span(RhaiErrorKind.LexError, "invalid UTF-8 in raw string at byte ${at}", start)
+                }
+                check_str_size(lx, s.len(), start)?
+                return Token { kind: TokenKind.Str(move s), span: start }
+            }
+        }
+        if b == '\r' && lx.peek_at(src, 1u64) == '\n' {
+            let _ = lx.advance_byte(src)
+            let _ = lx.advance_byte(src)
+            out.push_byte('\n')
+        } else {
+            let ch: u8 = lx.advance_byte(src)
+            out.push_byte(ch)
+        }
+        check_str_size(lx, out.len(), start)?
+    }
+    fail RhaiError.at_span(RhaiErrorKind.UnterminatedString, "unterminated raw string literal", start)
+}
+
+/// Continues scanning the literal text portion of a backtick-interpolated string.
+/// Emits `InterpText` (if non-empty) and either `InterpExprStart` (pushing onto `interp_stack`)
+/// or `InterpEnd` when closing `` ` `` is encountered.
+priv fn lex_interp_segment(mut lx: Lexer, src: [u8], mut out: Vec<Token>, is_start: bool, open_span: Span) fails { RhaiError } {
+    if is_start {
+        // Rhai strips a single leading newline immediately after opening '`'
+        if lx.pos < src.len && src[lx.pos] == '\r' && lx.peek_at(src, 1u64) == '\n' {
+            let _ = lx.advance_byte(src)
+            let _ = lx.advance_byte(src)
+        } else if lx.pos < src.len && src[lx.pos] == '\n' {
+            let _ = lx.advance_byte(src)
+        }
+    }
+    let chunk_span: Span = lx.span()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while lx.pos < src.len {
+        let b: u8 = src[lx.pos]
+        if b == '`' {
+            let end_span: Span = lx.span()
+            let _ = lx.advance_byte(src)
+            // Doubled backtick `` escapes a literal backtick
+            if lx.pos < src.len && src[lx.pos] == '`' {
+                let _ = lx.advance_byte(src)
+                buf.push_byte('`')
+                check_str_size(lx, buf.len(), open_span)?
+            } else {
+                let txt: str = try { buf.to_str()? } catch {
+                    std.Malformed { at } => fail RhaiError.at_span(RhaiErrorKind.LexError, "invalid UTF-8 in template string at byte ${at}", open_span)
+                }
+                check_str_size(lx, txt.len(), open_span)?
+                if is_start {
+                    // Optimization: no `${...}` appeared -> plain `Str` literal!
+                    out.push(Token { kind: TokenKind.Str(move txt), span: open_span })
+                } else {
+                    if !txt.is_empty() {
+                        out.push(Token { kind: TokenKind.InterpText(move txt), span: chunk_span })
+                    }
+                    out.push(Token { kind: TokenKind.InterpEnd, span: end_span })
+                }
+                return ()
+            }
+        } else if b == '$' && lx.peek_at(src, 1u64) == '{' {
+            let expr_span: Span = lx.span()
+            let _ = lx.advance_byte(src) // '$'
+            let _ = lx.advance_byte(src) // '{'
+            let txt: str = try { buf.to_str()? } catch {
+                std.Malformed { at } => fail RhaiError.at_span(RhaiErrorKind.LexError, "invalid UTF-8 in template string at byte ${at}", open_span)
+            }
+            check_str_size(lx, txt.len(), open_span)?
+            if is_start {
+                out.push(Token { kind: TokenKind.InterpStart, span: open_span })
+            }
+            if !txt.is_empty() {
+                out.push(Token { kind: TokenKind.InterpText(move txt), span: chunk_span })
+            }
+            out.push(Token { kind: TokenKind.InterpExprStart, span: expr_span })
+            lx.interp_stack.push(0u64)
+            return ()
+        } else if b == '\\' && lx.peek_at(src, 1u64) == '$' && lx.peek_at(src, 2u64) == '{' {
+            // `\${` escapes `${` to literal `${`
+            let _ = lx.advance_byte(src) // '\'
+            let _ = lx.advance_byte(src) // '$'
+            buf.push_byte('$')
+            check_str_size(lx, buf.len(), open_span)?
+        } else if b == '\r' && lx.peek_at(src, 1u64) == '\n' {
+            let _ = lx.advance_byte(src)
+            let _ = lx.advance_byte(src)
+            buf.push_byte('\n')
+            check_str_size(lx, buf.len(), open_span)?
+        } else {
+            let ch: u8 = lx.advance_byte(src)
+            buf.push_byte(ch)
+            check_str_size(lx, buf.len(), open_span)?
+        }
+    }
+    fail RhaiError.at_span(RhaiErrorKind.UnterminatedString, "unterminated interpolated string literal", open_span)
+}
+
+/// Scans a char literal `'a'`, `'\n'`, `'\u2764'`, etc.
+priv fn lex_char(mut lx: Lexer, src: [u8], start: Span) -> Token fails { RhaiError } {
+    let _ = lx.advance_byte(src) // opening '\''
+    if lx.pos >= src.len {
+        fail RhaiError.at_span(RhaiErrorKind.UnterminatedString, "unterminated char literal", start)
+    }
+    let cp: u32 = if src[lx.pos] == '\\' {
+        let esc_span: Span = lx.span()
+        let _ = lx.advance_byte(src)
+        let decoded: Option<u32> = lex_escape(mut lx, src, false, esc_span)?
+        match decoded {
+            .Some(v) => v,
+            .None => fail RhaiError.at_span(RhaiErrorKind.InvalidEscape, "invalid escape in char literal", esc_span),
+        }
+    } else if src[lx.pos] == '\'' {
+        fail RhaiError.at_span(RhaiErrorKind.LexError, "empty char literal", start)
+    } else {
+        let lead: u8 = src[lx.pos]
+        let slen: u64 = std.text.scalar_len(lead)
+        if lx.pos + slen > src.len {
+            fail RhaiError.at_span(RhaiErrorKind.LexError, "truncated UTF-8 char literal", start)
+        }
+        let s: str = try { std.text.from_utf8_slice(src[lx.pos..(lx.pos + slen)])? } catch {
+            std.Malformed { .. } => fail RhaiError.at_span(RhaiErrorKind.LexError, "invalid UTF-8 in char literal", start)
+        }
+        let dec: std.text.Decoded = std.text.decode_char(s, 0u64)
+        for _ in 0u64..slen {
+            let _ = lx.advance_byte(src)
+        }
+        dec.c
+    }
+    if lx.pos >= src.len || src[lx.pos] != '\'' {
+        fail RhaiError.at_span(RhaiErrorKind.UnterminatedString, "unterminated char literal", start)
+    }
+    let _ = lx.advance_byte(src) // closing '\''
+    Token { kind: TokenKind.Char(cp), span: start }
+}
+
+/// Scans decimal, hexadecimal (`0x`), octal (`0o`), binary (`0b`), and float literals with `_` separators.
+priv fn lex_number(mut lx: Lexer, src: [u8], start: Span) -> Token fails { RhaiError } {
+    // Check base prefixes: 0x / 0X, 0o / 0O, 0b / 0B
+    if src[lx.pos] == '0' && lx.pos + 1u64 < src.len {
+        let p: u8 = src[lx.pos + 1u64]
+        if p == 'x' || p == 'X' || p == 'o' || p == 'O' || p == 'b' || p == 'B' {
+            let _ = lx.advance_byte(src)
+            let _ = lx.advance_byte(src)
+            let radix: u64 = if p == 'x' || p == 'X' { 16u64 } else if p == 'o' || p == 'O' { 8u64 } else { 2u64 }
+            let acc: u64 = 0u64
+            let digits: u64 = 0u64
+            while lx.pos < src.len {
+                let b: u8 = src[lx.pos]
+                if b == '_' {
+                    let _ = lx.advance_byte(src)
+                } else {
+                    let dv: Option<u32> = hex_val(b)
+                    match dv {
+                        .Some(d) if d.to_u64() < radix => {
+                            let _ = lx.advance_byte(src)
+                            let mul_res: Option<u64> = try {
+                                let m: u64 = acc.checked_mul(radix)?
+                                .Some(m.checked_add(d.to_u64())?)
+                            } catch {
+                                std.Overflow { .. } => .None
+                            }
+                            match mul_res {
+                                .Some(v) => { acc = v },
+                                .None => fail RhaiError.at_span(RhaiErrorKind.InvalidNumber, "integer literal overflow", start),
+                            }
+                            digits += 1u64
+                        },
+                        _ => break,
+                    }
+                }
+            }
+            if digits == 0u64 {
+                fail RhaiError.at_span(RhaiErrorKind.InvalidNumber, "expected digits after radix prefix", start)
+            }
+            return Token { kind: TokenKind.Int(acc.to_i64()), span: start }
+        }
+    }
+
+    // Decimal integer or float
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let is_float: bool = false
+    while lx.pos < src.len {
+        let b: u8 = src[lx.pos]
+        if std.text.is_ascii_digit(b) {
+            let _ = lx.advance_byte(src)
+            cleaned.push_byte(b)
+        } else if b == '_' {
+            let _ = lx.advance_byte(src)
+        } else {
+            break
+        }
+    }
+
+    // Fractional part: `.` followed by an ASCII digit (never consume `1..10` or `1.abs()`)
+    if lx.pos < src.len && src[lx.pos] == '.' && std.text.is_ascii_digit(lx.peek_at(src, 1u64)) {
+        is_float = true
+        let _ = lx.advance_byte(src)
+        cleaned.push_byte('.')
+        while lx.pos < src.len {
+            let b: u8 = src[lx.pos]
+            if std.text.is_ascii_digit(b) {
+                let _ = lx.advance_byte(src)
+                cleaned.push_byte(b)
+            } else if b == '_' {
+                let _ = lx.advance_byte(src)
+            } else {
+                break
+            }
+        }
+    }
+
+    // Optional scientific exponent `[eE][+-]?[0-9_]+`
+    if lx.pos < src.len && (src[lx.pos] == 'e' || src[lx.pos] == 'E') {
+        let next1: u8 = lx.peek_at(src, 1u64)
+        let next2: u8 = lx.peek_at(src, 2u64)
+        let valid_exp: bool = std.text.is_ascii_digit(next1)
+            || ((next1 == '+' || next1 == '-') && std.text.is_ascii_digit(next2))
+        if valid_exp {
+            is_float = true
+            let eb: u8 = lx.advance_byte(src)
+            cleaned.push_byte(eb)
+            if lx.pos < src.len && (src[lx.pos] == '+' || src[lx.pos] == '-') {
+                let sb: u8 = lx.advance_byte(src)
+                cleaned.push_byte(sb)
+            }
+            while lx.pos < src.len {
+                let b: u8 = src[lx.pos]
+                if std.text.is_ascii_digit(b) {
+                    let _ = lx.advance_byte(src)
+                    cleaned.push_byte(b)
+                } else if b == '_' {
+                    let _ = lx.advance_byte(src)
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let num_str: str = try { cleaned.to_str()? } catch {
+        std.Malformed { .. } => fail RhaiError.at_span(RhaiErrorKind.InvalidNumber, "invalid number literal", start)
+    }
+    if is_float {
+        let f: f64 = try { std.num.parse_f64(num_str)? } catch {
+            std.Malformed { .. } => fail RhaiError.at_span(RhaiErrorKind.InvalidNumber, "invalid float literal: ${num_str}", start)
+        }
+        Token { kind: TokenKind.Float(f), span: start }
+    } else {
+        let n: i64 = try { std.num.parse_i64(num_str)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                if num_str == "9223372036854775808" {
+                    return Token { kind: TokenKind.IntMinMag, span: start }
+                }
+                fail RhaiError.at_span(RhaiErrorKind.InvalidNumber, "invalid integer literal: ${num_str}", start)
+            }
+        }
+        Token { kind: TokenKind.Int(n), span: start }
+    }
+}
+
+/// Scans an identifier or keyword.
+priv fn lex_ident_or_kw(mut lx: Lexer, src: [u8], start: Span) -> Token fails { RhaiError } {
+    let from: u64 = lx.pos
+    while lx.pos < src.len && is_ident_continue(src[lx.pos]) {
+        let _ = lx.advance_byte(src)
+    }
+    let word: str = try { std.text.from_utf8_slice(src[from..lx.pos])? } catch {
+        std.Malformed { .. } => fail RhaiError.at_span(RhaiErrorKind.LexError, "invalid UTF-8 in identifier", start)
+    }
+    let kind: TokenKind = if word == "let" { TokenKind.KwLet }
+        else if word == "const" { TokenKind.KwConst }
+        else if word == "fn" { TokenKind.KwFn }
+        else if word == "private" { TokenKind.KwPrivate }
+        else if word == "if" { TokenKind.KwIf }
+        else if word == "else" { TokenKind.KwElse }
+        else if word == "switch" { TokenKind.KwSwitch }
+        else if word == "while" { TokenKind.KwWhile }
+        else if word == "do" { TokenKind.KwDo }
+        else if word == "until" { TokenKind.KwUntil }
+        else if word == "loop" { TokenKind.KwLoop }
+        else if word == "for" { TokenKind.KwFor }
+        else if word == "in" { TokenKind.KwIn }
+        else if word == "break" { TokenKind.KwBreak }
+        else if word == "continue" { TokenKind.KwContinue }
+        else if word == "return" { TokenKind.KwReturn }
+        else if word == "throw" { TokenKind.KwThrow }
+        else if word == "try" { TokenKind.KwTry }
+        else if word == "catch" { TokenKind.KwCatch }
+        else if word == "true" { TokenKind.KwTrue }
+        else if word == "false" { TokenKind.KwFalse }
+        else if word == "this" { TokenKind.KwThis }
+        else { TokenKind.Ident(move word) }
+    Token { kind: move kind, span: start }
+}
+
+/// Tokenizes Rhai source text into a `Vec<Token>` terminated by `TokenKind.Eof`.
+pub fn tokenize(src_text: str) -> Vec<Token> fails { RhaiError } {
+    tokenize_with_limit(src_text, 0u64)?
+}
+
+/// Tokenizes Rhai source text with an optional compile-time `max_string_size` ceiling (`0` = unlimited).
+pub fn tokenize_with_limit(src_text: str, max_string_size: u64) -> Vec<Token> fails { RhaiError } {
+    let src: [u8] = src_text
+    let lx: Lexer = Lexer.new(max_string_size)
+    let tokens: Vec<Token> = Vec.with_capacity(64u64)
+
+    while true {
+        skip_ws_and_comments(mut lx, src)?
+        if lx.pos >= src.len {
+            if !lx.interp_stack.is_empty() {
+                fail RhaiError.at_span(
+                    RhaiErrorKind.UnterminatedString,
+                    "unterminated string interpolation expression",
+                    lx.span(),
+                )
+            }
+            tokens.push(Token { kind: TokenKind.Eof, span: lx.span() })
+            return tokens
+        }
+
+        let start: Span = lx.span()
+        let b: u8 = src[lx.pos]
+
+        // String literals
+        if b == '"' {
+            tokens.push(lex_string(mut lx, src, start)?)
+        } else if b == '`' {
+            let _ = lx.advance_byte(src)
+            lex_interp_segment(mut lx, src, mut tokens, true, start)?
+        } else if b == '\'' {
+            tokens.push(lex_char(mut lx, src, start)?)
+        } else if b == '#' {
+            if lx.peek_at(src, 1u64) == '{' {
+                let _ = lx.advance_byte(src)
+                let _ = lx.advance_byte(src)
+                if !lx.interp_stack.is_empty() {
+                    let top: u64 = lx.interp_stack.len() - 1u64
+                    lx.interp_stack[top] += 1u64
+                }
+                tokens.push(Token { kind: TokenKind.MapStart, span: start })
+            } else {
+                // Count `#` followed by `"` for raw string `#"..."#`
+                let hashes: u64 = 0u64
+                while lx.peek_at(src, hashes) == '#' {
+                    hashes += 1u64
+                }
+                if lx.peek_at(src, hashes) == '"' {
+                    tokens.push(lex_raw_string(mut lx, src, hashes, start)?)
+                } else {
+                    fail RhaiError.at_span(RhaiErrorKind.LexError, "unexpected '#'", start)
+                }
+            }
+        } else if std.text.is_ascii_digit(b) {
+            tokens.push(lex_number(mut lx, src, start)?)
+        } else if is_ident_start(b) {
+            tokens.push(lex_ident_or_kw(mut lx, src, start)?)
+        } else if b == '{' {
+            let _ = lx.advance_byte(src)
+            if !lx.interp_stack.is_empty() {
+                let top: u64 = lx.interp_stack.len() - 1u64
+                lx.interp_stack[top] += 1u64
+            }
+            tokens.push(Token { kind: TokenKind.LBrace, span: start })
+        } else if b == '}' {
+            let _ = lx.advance_byte(src)
+            if !lx.interp_stack.is_empty() {
+                let top: u64 = lx.interp_stack.len() - 1u64
+                if lx.interp_stack[top] == 0u64 {
+                    let _ = lx.interp_stack.pop() catch { NotFound {} => 0u64 }
+                    tokens.push(Token { kind: TokenKind.InterpExprEnd, span: start })
+                    lex_interp_segment(mut lx, src, mut tokens, false, start)?
+                } else {
+                    lx.interp_stack[top] -= 1u64
+                    tokens.push(Token { kind: TokenKind.RBrace, span: start })
+                }
+            } else {
+                tokens.push(Token { kind: TokenKind.RBrace, span: start })
+            }
+        } else if b == '(' {
+            let _ = lx.advance_byte(src)
+            tokens.push(Token { kind: TokenKind.LParen, span: start })
+        } else if b == ')' {
+            let _ = lx.advance_byte(src)
+            tokens.push(Token { kind: TokenKind.RParen, span: start })
+        } else if b == '[' {
+            let _ = lx.advance_byte(src)
+            tokens.push(Token { kind: TokenKind.LBracket, span: start })
+        } else if b == ']' {
+            let _ = lx.advance_byte(src)
+            tokens.push(Token { kind: TokenKind.RBracket, span: start })
+        } else if b == ',' {
+            let _ = lx.advance_byte(src)
+            tokens.push(Token { kind: TokenKind.Comma, span: start })
+        } else if b == ':' {
+            let _ = lx.advance_byte(src)
+            tokens.push(Token { kind: TokenKind.Colon, span: start })
+        } else if b == ';' {
+            let _ = lx.advance_byte(src)
+            tokens.push(Token { kind: TokenKind.Semi, span: start })
+        } else if b == '.' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '.' {
+                let _ = lx.advance_byte(src)
+                if lx.peek(src) == '=' {
+                    let _ = lx.advance_byte(src)
+                    tokens.push(Token { kind: TokenKind.RangeIncl, span: start })
+                } else {
+                    tokens.push(Token { kind: TokenKind.RangeExcl, span: start })
+                }
+            } else {
+                tokens.push(Token { kind: TokenKind.Dot, span: start })
+            }
+        } else if b == '?' {
+            let _ = lx.advance_byte(src)
+            let next: u8 = lx.peek(src)
+            if next == '.' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.Elvis, span: start })
+            } else if next == '[' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.QuestionBracket, span: start })
+            } else if next == '?' {
+                let _ = lx.advance_byte(src)
+                if lx.peek(src) == '=' {
+                    let _ = lx.advance_byte(src)
+                    tokens.push(Token { kind: TokenKind.NullCoalEq, span: start })
+                } else {
+                    tokens.push(Token { kind: TokenKind.DoubleQuestion, span: start })
+                }
+            } else {
+                fail RhaiError.at_span(RhaiErrorKind.LexError, "unexpected '?'", start)
+            }
+        } else if b == '+' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.PlusEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Plus, span: start })
+            }
+        } else if b == '-' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.MinusEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Minus, span: start })
+            }
+        } else if b == '*' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '*' {
+                let _ = lx.advance_byte(src)
+                if lx.peek(src) == '=' {
+                    let _ = lx.advance_byte(src)
+                    tokens.push(Token { kind: TokenKind.PowerEq, span: start })
+                } else {
+                    tokens.push(Token { kind: TokenKind.Power, span: start })
+                }
+            } else if lx.peek(src) == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.StarEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Star, span: start })
+            }
+        } else if b == '/' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.SlashEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Slash, span: start })
+            }
+        } else if b == '%' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.PercentEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Percent, span: start })
+            }
+        } else if b == '=' {
+            let _ = lx.advance_byte(src)
+            let next: u8 = lx.peek(src)
+            if next == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.EqEq, span: start })
+            } else if next == '>' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.FatArrow, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Eq, span: start })
+            }
+        } else if b == '!' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.NotEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Bang, span: start })
+            }
+        } else if b == '<' {
+            let _ = lx.advance_byte(src)
+            let next: u8 = lx.peek(src)
+            if next == '<' {
+                let _ = lx.advance_byte(src)
+                if lx.peek(src) == '=' {
+                    let _ = lx.advance_byte(src)
+                    tokens.push(Token { kind: TokenKind.ShlEq, span: start })
+                } else {
+                    tokens.push(Token { kind: TokenKind.Shl, span: start })
+                }
+            } else if next == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.Le, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Lt, span: start })
+            }
+        } else if b == '>' {
+            let _ = lx.advance_byte(src)
+            let next: u8 = lx.peek(src)
+            if next == '>' {
+                let _ = lx.advance_byte(src)
+                if lx.peek(src) == '=' {
+                    let _ = lx.advance_byte(src)
+                    tokens.push(Token { kind: TokenKind.ShrEq, span: start })
+                } else {
+                    tokens.push(Token { kind: TokenKind.Shr, span: start })
+                }
+            } else if next == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.Ge, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Gt, span: start })
+            }
+        } else if b == '&' {
+            let _ = lx.advance_byte(src)
+            let next: u8 = lx.peek(src)
+            if next == '&' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.AndAnd, span: start })
+            } else if next == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.AndEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.And, span: start })
+            }
+        } else if b == '|' {
+            let _ = lx.advance_byte(src)
+            let next: u8 = lx.peek(src)
+            if next == '|' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.OrOr, span: start })
+            } else if next == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.OrEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Or, span: start })
+            }
+        } else if b == '^' {
+            let _ = lx.advance_byte(src)
+            if lx.peek(src) == '=' {
+                let _ = lx.advance_byte(src)
+                tokens.push(Token { kind: TokenKind.CaretEq, span: start })
+            } else {
+                tokens.push(Token { kind: TokenKind.Caret, span: start })
+            }
+        } else {
+            fail RhaiError.at_span(RhaiErrorKind.LexError, "unexpected character byte ${b}", start)
+        }
+    }
+    tokens
+}

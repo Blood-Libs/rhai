@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to `rhai` are documented in this file.
+
+## [0.1.0] - 2026-12-30
+
+### Added
+- Complete pure Blood `v0.0.26` Rhai embedded scripting language implementation (`caps: []`, `0 unsafe`, `0` external dependencies, native LLVM and freestanding `wasm32-unknown-unknown` compatible).
+- Dynamic runtime type system (`dynamic.blood`): `Dynamic` (`Unit`, `Bool`, `Int`, `Float`, `Char`, `String`, `Blob`, `Array`, `Map`, `Range`, `FnPtr`, `Closure`), adaptive `RhaiMap` with automatic promotion from compact `Vec<(str, Dynamic)>` to HashDoS-resistant `std.SecureMap<str, Dynamic>` at `>= 16` entries, typed accessors, strict RFC 8259 JSON bridge (`Dynamic.from_json` / `Dynamic.to_json`), and `Scope` for host <-> script variable/constant exchange.
+- Zero-copy `[u8]` lexer (`lexer.blood`): `//` and nested `/* ... /* ... */ ... */` comments, shebangs, strings with escapes (`\x`, `\u`, `\U`, `""`, line continuations), raw strings `#"..."#`, interpolated backtick strings `` `Hello ${name}, 1+2=${1+2}!` `` with nested blocks and templates, chars, dec/hex/oct/bin/float literals with `_` separators, and exact 1-based `line`/`col` + `byte_offset` spans.
+- Arena-indexed AST and Pratt/recursive-descent parser (`ast.blood`, `parser.blood`): exact Rhai operator precedence, right-associative `**`, null coalescing `??`/`??=`, optional chaining `?.`/`?[`, ranges & open-ended slices `[a..b]`/`[..]`/`[..=]`, `let`/`const`, all compound assignments, `if`/`else`, `switch` (multi-patterns, ranges, guards, `_` validation), `while`/`do-while`/`do-until`/`loop`/`for` (item and `(item, idx)`), `break [val]`/`continue`/`return`/`throw`, `try`/`catch`, `fn`/`private fn` with arity overloading, closures `|x, y| ...`, `compile`/`compile_expression`, and configurable `max_expr_depths`.
+- Sandboxed tree-walking evaluator (`eval.blood`, `engine.blood`): anti-DoS `Limits` (`max_operations`, `max_call_levels` default `64`, `max_string_size`, `max_array_size`, `max_map_size` with recursive container size accounting, uncatchable by `try`/`catch`), lexical scoping with shadowing and `const` immutability, shared-cell mutable closure captures (`is_shared`), UFCS and `this` writeback, `Engine.register_fn` / `register_variadic_fn`, `Engine.call_fn`, and pure captured `print`/`debug` output.
+- Built-in Rhai standard library (`stdlib.blood`): 80+ methods and free functions across Strings, Arrays (including higher-order `map`, `filter`, `reduce`, `reduce_rev`, `some`, `all`, `for_each`, `find`, `sort`, `dedup`, `drain`, `retain`, `zip`), Maps (including OOP method dispatch), Blobs, Ranges, Math & numeric conversions, JSON (`parse_json`/`to_json`), `range`, `Fn`/`call`/`curry`, `eval`, and introspection.
+- Comprehensive test suite (`lexer_parser_tests.blood`, `eval_control_flow_tests.blood`, `stdlib_sandbox_host_tests.blood`, `property_tests.blood`) covering upstream `rhaiscript/rhai` conformance tests plus 5 `std.Tape` property/fuzzing tests.
