@@ -1,5 +1,9 @@
 # `rhai` — Rhai Embedded Scripting Language for Blood
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rhai@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` implementation of the [Rhai](https://rhai.rs) embedded scripting language:
 byte-slice lexer, Pratt + recursive-descent parser, reusable arena-indexed AST, sandboxed
 anti-DoS evaluator, adaptive `Small`/`SecureMap` object maps, host function registration, and
@@ -120,6 +124,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rhai` 1.28.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4287880502721924852`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 67-rhai Benchmark Workload (Rhai Embedded Scripting Compilation & Evaluation Suite)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 2.350 ms/call | 2.580 ms/call | **Blood 1.10× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 4052 KiB | 4840 KiB | -16% |
+| **Native ELF binary** (stripped release) | 797.5 KiB | 2553.9 KiB | -69% |
+| **Release build time** (cold) | 5.0s | 29.4s | 5.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 5.647 ms/call | 4.794 ms/call | Rust 1.18× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 706.8 KiB / **237.6 KiB** | 1967.8 KiB / 486.8 KiB | -51% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 446.3 KiB / **182.0 KiB** | 1008.9 KiB / 347.4 KiB | -48% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.26s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.10× faster natively** (`2.350 ms` vs `2.580 ms`) and Rust leads **1.18×** in WASM32 (-48% `Oz` gz), with `0 unsafe`, `caps: []`, -69% native ELF, and -16% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
