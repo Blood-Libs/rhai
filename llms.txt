@@ -1,0 +1,29 @@
+# rhai (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Rhai embedded scripting language lexer, parser, AST, and sandboxed evaluator with operation/depth limits
+
+- Version: v0.1.0
+- Package name: rhai
+- Install: `blood pkg add github:Blood-Libs/rhai@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/rhai
+- Docs: https://blood-libs.github.io/rhai/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 2.350 ms vs Rust 2.580 ms (1.10x Rust/Blood)
+- WASM32: Blood 5.647 ms vs Rust 4.794 ms
+- Native ELF: Blood 797.5 KiB vs Rust 2553.9 KiB (-69%)
+- Peak RSS: Blood 4052 KiB vs Rust 4840 KiB (-16%)
+
+## Modules (8 source files, 9051 LOC, 24 pub fn)
+- `ast.blood` (346 LOC, 0 pub fn, 11 pub types)
+- `dynamic.blood` (793 LOC, 2 pub fn, 7 pub types)
+- `engine.blood` (210 LOC, 0 pub fn, 1 pub types)
+- `error.blood` (114 LOC, 0 pub fn, 3 pub types)
+- `eval.blood` (2712 LOC, 17 pub fn, 4 pub types)
+- `lexer.blood` (967 LOC, 2 pub fn, 2 pub types)
+- `parser.blood` (1132 LOC, 1 pub fn, 1 pub types)
+- `stdlib.blood` (1879 LOC, 2 pub fn, 1 pub types)
